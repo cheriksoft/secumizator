@@ -119,6 +119,11 @@ class ReceiverFrontEnd:
             self.video_sos, rf, zi=self.video_zi
         )
         comp_full = comp_full.astype(np.float32)
+        if self.rx_std.negative_modulation:
+            # Negative vision modulation: sync is the maximum carrier.  A
+            # synchronous detector recovers an inverted picture; restore the
+            # composite polarity before AGC and colour decoding.
+            comp_full = 1.0 - comp_full
 
         notched, self.luma_zi = signal.sosfilt(
             self.luma_notch, comp_full, zi=self.luma_zi
@@ -530,6 +535,9 @@ class VideoDecoder:
         gl = np.round(global_lines).astype(np.int64)
         parity = (gl & 1)
         centers = np.where(parity == 0, color.secam_db, color.secam_dr).astype(np.float64)
+        deviations = np.where(
+            parity == 0, color.secam_dev_db, color.secam_dev_dr
+        ).astype(np.float64)
         mix = np.exp(-1j * 2.0 * math.pi * centers[:, None] * t_active)
         base = c.astype(np.complex64) * mix.astype(np.complex64)
         spec = np.fft.fft(base, axis=1)
@@ -538,11 +546,14 @@ class VideoDecoder:
         d = base[:, 1:] * np.conj(base[:, :-1])
         freq = np.angle(d) / (2.0 * math.pi / self.fs)
         m = np.empty((L, n), dtype=np.float32)
-        m[:, 0] = freq[:, 0] / color.secam_dev if n > 1 else 0.0
-        m[:, 1:] = (freq / color.secam_dev).astype(np.float32)
+        m[:, 0] = freq[:, 0] / deviations if n > 1 else 0.0
+        m[:, 1:] = (freq / deviations[:, None]).astype(np.float32)
         m = np.clip(m, -1.6, 1.6)
-        u_line = m / 1.5
-        v_line = -m / 1.9
+        # The discriminator gives normalized Db/Dr.  The SECAM line delay
+        # reconstructs colour differences (B-Y, R-Y); the RGB matrix below
+        # expects BT.601 U/V, so apply the standard scaling.
+        u_line = (m / 1.5) * 0.492
+        v_line = (-m / 1.9) * 0.877
 
         u = np.empty_like(m)
         v = np.empty_like(m)

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import atexit
+import contextlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -25,7 +27,13 @@ from .ffmpeg_io import (
     probe,
     read_audio,
 )
-from .rf import AUDIO_RATE, AudioCarrier, ChannelSimulator, VSBFilter
+from .rf import (
+    AUDIO_RATE,
+    AudioCarrier,
+    ChannelSimulator,
+    VSBFilter,
+    make_video_envelope,
+)
 from .settings import RenderSettings, estimate_iq_bytes
 from .standards import tx_sample_rate
 from .vhs import VHSAudioStage, VHSProfile, VHSVideoStage
@@ -50,43 +58,161 @@ class PreviewResult:
 
 # ---------------------------------------------------------------------------
 # Temporary workspace
+#
+# Several instances may run at once.  A cleanup must never remove another
+# process's session.  Each workspace holds an OS file lock for its lifetime;
+# cleanup only removes sessions whose lock can be acquired.  A short global
+# lock in the system temp directory serialises session creation and cleanup.
 # ---------------------------------------------------------------------------
-def prepare_temp_dir() -> None:
-    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+_GLOBAL_TEMP_LOCK = Path(tempfile.gettempdir()) / "secumizator-temp-global.lock"
+
+
+def _open_lock(path: Path):
+    fh = open(path, "a+b")
+    fh.seek(0, os.SEEK_END)
+    if fh.tell() == 0:
+        fh.write(b"1")
+        fh.flush()
+    fh.seek(0)
+    return fh
+
+
+def _lock_fh(fh, timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while True:
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.03)
+        except Exception:
+            return False
+
+
+def _unlock_fh(fh) -> None:
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _global_temp_guard(timeout: float = 5.0):
+    _GLOBAL_TEMP_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fh = _open_lock(_GLOBAL_TEMP_LOCK)
+    if not _lock_fh(fh, timeout=timeout):
+        fh.close()
+        raise RuntimeError("Не удалось получить блокировку временной папки.")
+    try:
+        yield
+    finally:
+        _unlock_fh(fh)
+        fh.close()
+
+
+def _session_is_active(path: Path) -> bool:
+    lock_path = path / ".lock"
+    if lock_path.is_file():
+        try:
+            fh = _open_lock(lock_path)
+        except Exception:
+            return True
+        active = not _lock_fh(fh, timeout=0.0)
+        if not active:
+            _unlock_fh(fh)
+        fh.close()
+        return active
+    # Old/partially-created session without a lock: only remove if it is old.
+    try:
+        return (time.time() - path.stat().st_mtime) < 600.0
+    except Exception:
+        return True
+
+
+def _clean_temp_dir_locked() -> None:
     for child in TEMP_DIR.iterdir():
         try:
             if child.is_dir():
+                if _session_is_active(child):
+                    continue
                 shutil.rmtree(child, ignore_errors=True)
             else:
                 child.unlink(missing_ok=True)
         except Exception:
             pass
+
+
+def prepare_temp_dir() -> None:
+    """Create temp/ and remove only sessions that are no longer active."""
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        with _global_temp_guard(timeout=5.0):
+            _clean_temp_dir_locked()
+    except Exception:
+        # A cleanup failure must not prevent the application from starting.
+        pass
 
 
 def clean_temp_dir() -> None:
     if not TEMP_DIR.exists():
         return
-    for child in TEMP_DIR.iterdir():
-        try:
-            if child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                child.unlink(missing_ok=True)
-        except Exception:
-            pass
+    try:
+        with _global_temp_guard(timeout=5.0):
+            _clean_temp_dir_locked()
+    except Exception:
+        pass
 
 
 class TempWorkspace:
     def __init__(self, prefix: str = "run_"):
         self.path: Optional[Path] = None
         self.prefix = prefix
+        self._lock_fh = None
 
     def __enter__(self) -> Path:
         TEMP_DIR.mkdir(parents=True, exist_ok=True)
-        self.path = Path(tempfile.mkdtemp(prefix=self.prefix, dir=TEMP_DIR))
+        path: Optional[Path] = None
+        with _global_temp_guard(timeout=10.0):
+            try:
+                path = Path(tempfile.mkdtemp(prefix=self.prefix, dir=TEMP_DIR))
+                lock = _open_lock(path / ".lock")
+                if not _lock_fh(lock, timeout=5.0):
+                    lock.close()
+                    raise RuntimeError("Не удалось заблокировать временную сессию.")
+                self.path = path
+                self._lock_fh = lock
+            except Exception:
+                if path is not None:
+                    shutil.rmtree(path, ignore_errors=True)
+                raise
         return self.path
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if self._lock_fh is not None:
+            _unlock_fh(self._lock_fh)
+            try:
+                self._lock_fh.close()
+            except Exception:
+                pass
+            self._lock_fh = None
         if self.path is not None:
             shutil.rmtree(self.path, ignore_errors=True)
             self.path = None
@@ -108,6 +234,33 @@ def _normalise_output_path(path: str) -> Path:
             "Итоговый файл должен быть уже сжатым."
         )
     return p.resolve()
+
+
+def _install_final(src: Path, dest: Path) -> None:
+    """Install the completed output without touching an existing result.
+
+    The mux is written into the temporary session first.  We replace the
+    destination only after a successful mux.  On a cross-device temp folder a
+    copy to a hidden sibling file is used; the previous result is never
+    unlinked on failure.
+    """
+    if not src.is_file() or src.stat().st_size == 0:
+        raise RuntimeError("Временный итоговый файл пуст.")
+    try:
+        os.replace(src, dest)
+        return
+    except OSError:
+        pass
+
+    install_tmp = dest.parent / f".{dest.name}.{os.getpid()}.secum_tmp"
+    try:
+        shutil.copy2(src, install_tmp)
+        os.replace(install_tmp, dest)
+    finally:
+        try:
+            install_tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _ensure_probe(settings: RenderSettings) -> MediaInfo:
@@ -199,8 +352,8 @@ def _transmit(
 
     log(
         f"Передатчик: {tx_std.key}/{tx_color.system.value}, "
-        f"{tx_std.lines} строк, {tx_std.fps:.3f} кадр/с, "
-        f"IQ {fs/1e6:.3f} МГц"
+        f"{tx_std.lines} строк, {tx_std.fps:.3f} кадр/с / "
+        f"{tx_std.field_rate:.3f} полей/с, IQ {fs/1e6:.3f} МГц"
     )
 
     audio = None
@@ -221,33 +374,59 @@ def _transmit(
 
     frames_written = 0
     frame_samples = comp_gen.geom.frame_samples
+    # Read source images at the *field* rate.  Each transmitted frame takes
+    # one image for field 1 and the next image for field 2.  This keeps 50p/
+    # 60p temporal states instead of collapsing them to 25/29.97 fps first.
+    source_fields_est = n_est * 2
     reader = VideoFrameReader(
         settings.input_path,
         width,
         height,
-        tx_std.fps,
-        max_frames=n_est,
+        tx_std.field_rate,
+        max_frames=source_fields_est,
         source_fps=settings.source_fps,
         frame_interp=settings.frame_interp,
     )
+    source_iter = iter(reader)
+    last_pair = None
+
+    def emit_frame(fh, frame_idx: int, rgb1: np.ndarray, rgb2: np.ndarray) -> None:
+        nonlocal frames_written
+        t0 = frame_idx * tx_std.frame_time
+        comp = comp_gen.generate(
+            rgb1, frame_idx, settings.overload, rgb_second=rgb2
+        )
+        env = make_video_envelope(comp, tx_std.negative_modulation)
+        iq_video = vsb.apply(env, use_gpu=settings.use_cuda and gpu.available())
+        iq_audio = audio_carrier.generate(t0, frame_samples)
+        iq = iq_video + iq_audio
+        iq = channel.process(iq, frame_idx, t0)
+        _write_iq_chunk(fh, iq, scale, settings.iq_bits)
+        frames_written += 1
+        pct = 2 + int(43 * frames_written / n_est)
+        progress(min(45, pct), f"Передача: кадр {frames_written}/{n_est}")
+
     try:
         with open(iq_path, "wb", buffering=1024 * 1024) as fh:
-            for rgb in reader:
+            for frame_idx in range(n_est):
                 if cancel.is_set():
                     raise OperationCancelled()
-                frame_idx = frames_written
-                t0 = frame_idx * tx_std.frame_time
-                comp = comp_gen.generate(rgb, frame_idx, settings.overload)
-                env = 0.15 + 0.85 * comp
-                np.clip(env, 0.02, 1.35, out=env)
-                iq_video = vsb.apply(env, use_gpu=settings.use_cuda and gpu.available())
-                iq_audio = audio_carrier.generate(t0, frame_samples)
-                iq = iq_video + iq_audio
-                iq = channel.process(iq, frame_idx, t0)
-                _write_iq_chunk(fh, iq, scale, settings.iq_bits)
-                frames_written += 1
-                pct = 2 + int(43 * frames_written / n_est)
-                progress(min(45, pct), f"Передача: кадр {frames_written}/{n_est}")
+                try:
+                    rgb1 = next(source_iter)
+                except StopIteration:
+                    break
+                try:
+                    rgb2 = next(source_iter)
+                except StopIteration:
+                    rgb2 = rgb1
+                last_pair = (rgb1, rgb2)
+                emit_frame(fh, frame_idx, rgb1, rgb2)
+            # Frame-rate filters may end one field pair early.  Freeze the
+            # last state so the output keeps the nominal source duration.
+            while frames_written < n_est and last_pair is not None:
+                if cancel.is_set():
+                    raise OperationCancelled()
+                emit_frame(fh, frames_written, last_pair[0], last_pair[1])
     finally:
         reader.close()
 
@@ -425,21 +604,16 @@ def render(
             settings, meta, temp_dir, log, progress, cancel
         )
         progress(96, "Сборка итогового файла")
-        try:
-            mux_final(
-                str(video_path),
-                str(output),
-                audio_mode=audio_mode,
-                audio_path=str(audio_raw_path) if audio_mode == "raw" else "",
-                audio_rate=audio_rate,
-                source_path=settings.input_path,
-            )
-        except Exception:
-            try:
-                output.unlink(missing_ok=True)
-            except Exception:
-                pass
-            raise
+        final_tmp = temp_dir / f"final{output.suffix.lower()}"
+        mux_final(
+            str(video_path),
+            str(final_tmp),
+            audio_mode=audio_mode,
+            audio_path=str(audio_raw_path) if audio_mode == "raw" else "",
+            audio_rate=audio_rate,
+            source_path=settings.input_path,
+        )
+        _install_final(final_tmp, output)
         progress(100, "Готово")
         log(f"Итоговый файл: {output}")
     return str(output)
@@ -478,11 +652,12 @@ def preview_frame(
         target_time = target_field / field_rate
 
     n_total_est = max(1, int(round(settings.duration * tx_std.fps)))
-    frame_idx0 = max(0, int(math.floor(target_time * tx_std.fps)) - 4)
-    n_frames = min(10, max(6, n_total_est - frame_idx0))
-    frame_idx0 = min(frame_idx0, max(0, n_total_est - n_frames))
+    target_tx_frame = max(0, int(math.floor(target_time * tx_std.fps)))
+    frame_idx0 = max(0, target_tx_frame - 4)
+    n_tx_frames = min(10, max(6, n_total_est - frame_idx0))
+    frame_idx0 = min(frame_idx0, max(0, n_total_est - n_tx_frames))
     t0 = frame_idx0 * tx_std.frame_time
-    n_frames = min(n_frames, max(4, n_total_est - frame_idx0))
+    n_tx_frames = min(n_tx_frames, max(4, n_total_est - frame_idx0))
 
     log(
         f"Превью: {tx_std.key}/{tx_color.system.value} → "
@@ -497,21 +672,32 @@ def preview_frame(
         settings.input_path,
         width,
         height,
-        tx_std.fps,
+        tx_std.field_rate,
         start_time=t0,
-        max_frames=n_frames,
+        max_frames=n_tx_frames * 2,
         source_fps=settings.source_fps,
         frame_interp=settings.frame_interp,
     )
     source_frames: List[np.ndarray] = []
     iq_parts: List[np.ndarray] = []
+    source_iter = iter(reader)
     try:
-        for i, rgb in enumerate(reader):
-            source_frames.append(rgb.copy())
+        for i in range(n_tx_frames):
+            try:
+                rgb1 = next(source_iter)
+            except StopIteration:
+                break
+            try:
+                rgb2 = next(source_iter)
+            except StopIteration:
+                rgb2 = rgb1
+            source_frames.append(rgb1.copy())
+            source_frames.append(rgb2.copy())
             frame_idx = frame_idx0 + i
-            comp = comp_gen.generate(rgb, frame_idx, settings.overload)
-            env = 0.15 + 0.85 * comp
-            np.clip(env, 0.02, 1.35, out=env)
+            comp = comp_gen.generate(
+                rgb1, frame_idx, settings.overload, rgb_second=rgb2
+            )
+            env = make_video_envelope(comp, tx_std.negative_modulation)
             iq_video = vsb.apply(env, use_gpu=settings.use_cuda and gpu.available())
             iq = channel.process(iq_video, frame_idx, frame_idx * tx_std.frame_time)
             iq_parts.append(iq)
@@ -544,7 +730,9 @@ def preview_frame(
     actual_field, received = chosen
     actual_time = actual_field / field_rate
 
-    source = _source_frame_for_time(source_frames, frame_idx0, actual_time, tx_std.fps)
+    source = _source_frame_for_time(
+        source_frames, frame_idx0 * 2, actual_time, tx_std.field_rate
+    )
     return PreviewResult(
         source=source,
         received=received,

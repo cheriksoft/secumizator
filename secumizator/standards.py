@@ -121,6 +121,16 @@ class BroadcastStandard:
     def frame_rate_text(self) -> str:
         return "25" if self.lines == 625 else "30000/1001"
 
+    @property
+    def negative_modulation(self) -> bool:
+        """True for the normal negative vision modulation.
+
+        System L (France) is the positive-modulation exception.  The sound
+        carrier of L is also AM in reality; this project keeps FM sound for
+        all systems as noted in the README.
+        """
+        return self.key != "L"
+
     def __str__(self) -> str:
         return (
             f"{self.key} · {self.channel_mhz:g} МГц · {self.lines} стр. · "
@@ -183,7 +193,8 @@ class ColorParams:
     burst_phase_deg: float     # nominal burst phase (for documentation)
     secam_db: float = 4.25e6   # SECAM Db centre
     secam_dr: float = 4.40625e6
-    secam_dev: float = 500e3
+    secam_dev_db: float = 230e3
+    secam_dev_dr: float = 280e3
 
     @property
     def is_secam(self) -> bool:
@@ -225,7 +236,8 @@ def color_params(system: ColorSystem | str, standard: BroadcastStandard) -> Colo
         burst_phase_deg=135.0 if system is ColorSystem.MESECAM else 0.0,
         secam_db=4.25e6,
         secam_dr=4.40625e6,
-        secam_dev=500e3,
+        secam_dev_db=230e3,
+        secam_dev_dr=280e3,
     )
 
 

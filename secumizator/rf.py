@@ -13,6 +13,21 @@ from .standards import BroadcastStandard, ColorParams
 AUDIO_RATE = 96000
 
 
+def make_video_envelope(comp: np.ndarray, negative_modulation: bool) -> np.ndarray:
+    """Map composite video levels to the AM vision envelope.
+
+    Negative modulation (B/G/D/H/I/K/K'/M/N): carrier is maximum at sync and
+    minimum at white.  Positive modulation (L): the opposite.  The receiver
+    restores the composite polarity according to its own standard.
+    """
+    if negative_modulation:
+        env = 0.15 + 0.85 * (1.0 - comp)
+    else:
+        env = 0.15 + 0.85 * comp
+    np.clip(env, 0.02, 1.35, out=env)
+    return env
+
+
 # ---------------------------------------------------------------------------
 # Vestigial-sideband filter
 # ---------------------------------------------------------------------------

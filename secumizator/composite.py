@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Optional
 
 import numpy as np
 
@@ -131,7 +132,8 @@ class CompositeGenerator:
         self.omega = 2.0 * math.pi * self.color.fsc
         self.secam_db = self.color.secam_db
         self.secam_dr = self.color.secam_dr
-        self.secam_dev = self.color.secam_dev
+        self.secam_dev_db = self.color.secam_dev_db
+        self.secam_dev_dr = self.color.secam_dev_dr
 
         # Global line count within the frame determines the PAL switch and
         # SECAM line alternation.
@@ -151,16 +153,7 @@ class CompositeGenerator:
             gate[-k:] = ramp[::-1]
         self._secam_gate = gate
 
-    def generate(self, rgb: np.ndarray, frame_idx: int, overload: float = 0.0) -> np.ndarray:
-        g = self.geom
-        std = self.std
-        fs = self.fs
-        if rgb.shape[0] != std.active_lines or rgb.shape[1] != 720:
-            raise ValueError(
-                f"Expected a {720}x{std.active_lines} source frame, got "
-                f"{rgb.shape[1]}x{rgb.shape[0]}"
-            )
-
+    def _yuv(self, rgb: np.ndarray):
         rgb_f = rgb.astype(np.float32) * (1.0 / 255.0)
         r = rgb_f[:, :, 0]
         gg = rgb_f[:, :, 1]
@@ -170,19 +163,55 @@ class CompositeGenerator:
         ry = r - y
         u = 0.492 * by
         v = 0.877 * ry
+        return y, by, ry, u, v
 
-        # Transmitter overload: luma gain/white clip plus a little chroma
-        # desaturation.  Keeping the nonlinearity out of the colour
-        # subcarrier avoids the "digital rainbow" look of clipping the
-        # composite as a whole.
+    @staticmethod
+    def _apply_overload(yuv, overload: float):
+        y, by, ry, u, v = yuv
         over = max(0.0, min(1.0, float(overload) / 100.0))
-        if over > 1e-6:
-            y = np.clip(y * (1.0 + 0.65 * over), 0.0, 1.0)
-            chroma_scale = 1.0 - 0.25 * over
-            u = u * chroma_scale
-            v = v * chroma_scale
-            by = by * chroma_scale
-            ry = ry * chroma_scale
+        if over <= 1e-6:
+            return y, by, ry, u, v
+        # Luma gain/white clip plus a little chroma desaturation.  Keeping
+        # the nonlinearity out of the colour subcarrier avoids the "digital
+        # rainbow" look of clipping the composite as a whole.
+        y = np.clip(y * (1.0 + 0.65 * over), 0.0, 1.0)
+        chroma_scale = 1.0 - 0.25 * over
+        u = u * chroma_scale
+        v = v * chroma_scale
+        by = by * chroma_scale
+        ry = ry * chroma_scale
+        return y, by, ry, u, v
+
+    def generate(
+        self,
+        rgb: np.ndarray,
+        frame_idx: int,
+        overload: float = 0.0,
+        rgb_second: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        g = self.geom
+        std = self.std
+        fs = self.fs
+        if rgb.shape[0] != std.active_lines or rgb.shape[1] != 720:
+            raise ValueError(
+                f"Expected a {720}x{std.active_lines} source frame, got "
+                f"{rgb.shape[1]}x{rgb.shape[0]}"
+            )
+        if rgb_second is None:
+            rgb_second = rgb
+        elif rgb_second.shape[0] != std.active_lines or rgb_second.shape[1] != 720:
+            raise ValueError(
+                f"Expected a {720}x{std.active_lines} second field frame, got "
+                f"{rgb_second.shape[1]}x{rgb_second.shape[0]}"
+            )
+
+        # Field 1 may come from source frame t, field 2 from source frame
+        # t + field_time.  This preserves 50p/60p motion instead of forming
+        # both fields from the same 25p image.
+        first = self._apply_overload(self._yuv(rgb), overload)
+        second = first if rgb_second is rgb else self._apply_overload(self._yuv(rgb_second), overload)
+        y1, by1, ry1, u1, v1 = first
+        y2, by2, ry2, u2, v2 = second
 
         comp = np.full(g.frame_samples, BLANK_LEVEL, dtype=np.float32)
         t_frame = frame_idx * std.frame_time
@@ -200,17 +229,21 @@ class CompositeGenerator:
                 comp[s:e] = SYNC_LEVEL
 
         # Active lines and colour modulation.
-        for _field, frame_line, src_line in self._active_indices:
+        for field, frame_line, src_line in self._active_indices:
             s = int(g.line_starts[frame_line])
             a0 = s + g.active_offset
             a1 = a0 + g.active_n
             if a1 > g.frame_samples:
                 continue
-            yl = _interp720(y[src_line], g)
-            ul = _interp720(u[src_line], g)
-            vl = _interp720(v[src_line], g)
-            by_l = _interp720(by[src_line], g)
-            ry_l = _interp720(ry[src_line], g)
+            if field == 0:
+                ysrc, bysrc, rysrc, usrc, vsrc = y1, by1, ry1, u1, v1
+            else:
+                ysrc, bysrc, rysrc, usrc, vsrc = y2, by2, ry2, u2, v2
+            yl = _interp720(ysrc[src_line], g)
+            ul = _interp720(usrc[src_line], g)
+            vl = _interp720(vsrc[src_line], g)
+            by_l = _interp720(bysrc[src_line], g)
+            ry_l = _interp720(rysrc[src_line], g)
 
             global_line = base_line + frame_line
             t_abs = t_frame + (a0 + np.arange(g.active_n, dtype=np.float64)) / fs
@@ -220,11 +253,13 @@ class CompositeGenerator:
                 if (global_line & 1) == 0:
                     m = 1.5 * by_l
                     f_center = self.secam_db
+                    deviation = self.secam_dev_db
                 else:
                     m = -1.9 * ry_l
                     f_center = self.secam_dr
+                    deviation = self.secam_dev_dr
                 m = np.clip(m, -1.2, 1.2).astype(np.float64)
-                inst = f_center + self.secam_dev * m
+                inst = f_center + deviation * m
                 phase = 2.0 * math.pi * np.cumsum(inst) / fs
                 chroma = SECAM_AMP * np.cos(phase).astype(np.float32)
                 chroma *= self._secam_gate
