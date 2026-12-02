@@ -8,6 +8,11 @@ __pycache__/
 ffmpeg/*
 !ffmpeg/README.md
 
+# Local archives/backups (may contain large source footage)
+*.rar
+*.7z
+*.zip
+
 # OS/editor noise
 .DS_Store
 Thumbs.db

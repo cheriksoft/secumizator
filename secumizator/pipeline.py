@@ -9,11 +9,12 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import shutil
 import tempfile
 import threading
 import time
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -36,7 +37,7 @@ from .rf import (
     VSBFilter,
     make_video_envelope,
 )
-from .settings import RenderSettings, estimate_iq_bytes
+from .settings import RenderSettings
 from .standards import tx_sample_rate
 from .vhs import VHSAudioStage, VHSProfile, VHSVideoStage
 
@@ -275,22 +276,6 @@ def _ensure_probe(settings: RenderSettings) -> MediaInfo:
     return info
 
 
-def _check_space(settings: RenderSettings, log: Callable[[str], None]) -> None:
-    need = estimate_iq_bytes(settings)
-    if need <= 0:
-        return
-    free = shutil.disk_usage(TEMP_DIR).free
-    log(
-        f"Оценка временного IQ: {need / (1024**3):.2f} ГБ; "
-        f"свободно на диске: {free / (1024**3):.2f} ГБ"
-    )
-    if need * 1.15 > free:
-        raise RuntimeError(
-            "Недостаточно места для временного IQ. "
-            "Выберите 8-битный IQ или более короткий фрагмент."
-        )
-
-
 def _write_iq_chunk(fh, iq: np.ndarray, scale: float, bits: int) -> None:
     if bits == 16:
         i = np.clip(np.real(iq) * scale, -32768.0, 32767.0).astype("<i2")
@@ -311,6 +296,19 @@ def _iq_scale(bits: int) -> float:
     return 58.0        # full scale ~2.19
 
 
+def _quantize_iq(iq: np.ndarray, scale: float, bits: int) -> np.ndarray:
+    """Apply the same ADC word length as the file-based IQ path."""
+    if bits == 16:
+        lo, hi, dtype = -32768.0, 32767.0, np.int16
+    else:
+        lo, hi, dtype = -128.0, 127.0, np.int8
+    i = np.clip(np.real(iq) * scale, lo, hi).astype(dtype)
+    q = np.clip(np.imag(iq) * scale, lo, hi).astype(dtype)
+    return (
+        i.astype(np.float32) + 1j * q.astype(np.float32)
+    ).astype(np.complex64) * np.float32(1.0 / scale)
+
+
 def _read_iq_chunk(fh, count: int, dtype, scale: float) -> np.ndarray:
     data = np.fromfile(fh, dtype=dtype, count=count * 2)
     if data.size < 2:
@@ -321,6 +319,53 @@ def _read_iq_chunk(fh, count: int, dtype, scale: float) -> np.ndarray:
     i = data[:, 0].astype(np.float32) * (1.0 / scale)
     q = data[:, 1].astype(np.float32) * (1.0 / scale)
     return (i + 1j * q).astype(np.complex64)
+
+
+def _put_iq(
+    q: "queue.Queue",
+    iq: np.ndarray,
+    cancel: threading.Event,
+    abort: threading.Event,
+) -> None:
+    """Blocking queue write with cancellation and bounded memory."""
+    while True:
+        if cancel.is_set() or abort.is_set():
+            raise OperationCancelled()
+        try:
+            q.put(iq, timeout=0.2)
+            return
+        except queue.Full:
+            continue
+
+
+def _queued_iq(
+    q: "queue.Queue",
+    chunk_samples: int,
+    cancel: threading.Event,
+    abort: threading.Event,
+) -> Iterable[np.ndarray]:
+    """Collect transmitter frames into receiver-sized IQ chunks."""
+    parts: List[np.ndarray] = []
+    have = 0
+    while True:
+        if cancel.is_set() or abort.is_set():
+            raise OperationCancelled()
+        try:
+            item = q.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        if item is None:
+            break
+        parts.append(item)
+        have += item.size
+        while have >= chunk_samples:
+            buf = parts[0] if len(parts) == 1 else np.concatenate(parts)
+            yield buf[:chunk_samples]
+            rest = buf[chunk_samples:]
+            parts = [rest] if rest.size else []
+            have = rest.size
+    if have:
+        yield parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
 def _source_frame_for_time(
@@ -356,6 +401,8 @@ def _transmit(
     log: Callable[[str], None],
     progress: Callable[[int, str], None],
     cancel: threading.Event,
+    sink: Optional[Callable[[np.ndarray], None]] = None,
+    on_meta: Optional[Callable[[dict], None]] = None,
 ) -> dict:
     tx_std = settings.tx_std_obj
     tx_color = settings.tx_color_obj
@@ -377,7 +424,9 @@ def _transmit(
         else:
             log(f"Звук: {audio.size/AUDIO_RATE:.2f} с, несущая +{tx_std.sound_offset_mhz:g} МГц")
 
-    comp_gen = CompositeGenerator(tx_std, tx_color, fs)
+    comp_gen = CompositeGenerator(
+        tx_std, tx_color, fs, use_gpu=settings.use_cuda and gpu.available()
+    )
     vsb = VSBFilter(tx_std, fs, comp_gen.geom.frame_samples)
     audio_carrier = AudioCarrier(
         tx_std,
@@ -389,8 +438,28 @@ def _transmit(
     channel = ChannelSimulator(settings, fs, use_gpu=settings.use_cuda and gpu.available())
     scale = _iq_scale(settings.iq_bits)
 
-    frames_written = 0
     frame_samples = comp_gen.geom.frame_samples
+    meta = {
+        "sample_rate": fs,
+        "iq_bits": settings.iq_bits,
+        "scale": scale,
+        "frames": 0,
+        "estimated_frames": n_est,
+        "frame_samples": frame_samples,
+        "duration": n_est * tx_std.frame_time,
+        "tx_standard": tx_std.key,
+        "tx_color": tx_color.system.value,
+        "lines": tx_std.lines,
+        "has_audio": bool(settings.has_audio and audio is not None),
+        "sound_offset_mhz": tx_std.sound_offset_mhz,
+        "sample_format": "interleaved_iq",
+        "streamed": sink is not None,
+    }
+    if on_meta is not None:
+        # Let the receiver start while the transmitter is still working.
+        on_meta(meta)
+
+    frames_written = 0
     field_mode = _source_field_mode(settings, tx_std)
     # 25p/29.97p sources use 2:2 fields (one image per TX frame, duplicated
     # into both fields).  50p/60p sources use one source image per field.
@@ -407,6 +476,7 @@ def _transmit(
     )
     source_iter = iter(reader)
     last_pair = None
+    tx_top = 20 if sink is not None else 45
     audio_executor = (
         ThreadPoolExecutor(max_workers=1) if audio_carrier.has_audio else None
     )
@@ -432,62 +502,61 @@ def _transmit(
             iq_audio = np.zeros(frame_samples, dtype=np.complex64)
         iq = iq_video + iq_audio
         iq = channel.process(iq, frame_idx, t0)
-        _write_iq_chunk(fh, iq, scale, settings.iq_bits)
+        if sink is not None:
+            sink(_quantize_iq(iq, scale, settings.iq_bits))
+        else:
+            _write_iq_chunk(fh, iq, scale, settings.iq_bits)
         frames_written += 1
-        pct = 2 + int(43 * frames_written / n_est)
-        progress(min(45, pct), f"Передача: кадр {frames_written}/{n_est}")
+        pct = 2 + int((tx_top - 2) * frames_written / n_est)
+        progress(min(tx_top, pct), f"Передача: кадр {frames_written}/{n_est}")
 
+    fh = (
+        open(iq_path, "wb", buffering=1024 * 1024)
+        if sink is None
+        else None
+    )
     try:
-        with open(iq_path, "wb", buffering=1024 * 1024) as fh:
-            for frame_idx in range(n_est):
-                if cancel.is_set():
-                    raise OperationCancelled()
+        for frame_idx in range(n_est):
+            if cancel.is_set():
+                raise OperationCancelled()
+            try:
+                rgb1 = next(source_iter)
+            except StopIteration:
+                break
+            if field_mode:
                 try:
-                    rgb1 = next(source_iter)
+                    rgb2 = next(source_iter)
                 except StopIteration:
-                    break
-                if field_mode:
-                    try:
-                        rgb2 = next(source_iter)
-                    except StopIteration:
-                        rgb2 = rgb1
-                else:
                     rgb2 = rgb1
-                last_pair = (rgb1, rgb2)
-                emit_frame(fh, frame_idx, rgb1, rgb2)
-            # Frame-rate filters may end one field pair early.  Freeze the
-            # last state so the output keeps the nominal source duration.
-            while frames_written < n_est and last_pair is not None:
-                if cancel.is_set():
-                    raise OperationCancelled()
-                emit_frame(fh, frames_written, last_pair[0], last_pair[1])
+            else:
+                rgb2 = rgb1
+            last_pair = (rgb1, rgb2)
+            emit_frame(fh, frame_idx, rgb1, rgb2)
+        # Frame-rate filters may end one field pair early.  Freeze the
+        # last state so the output keeps the nominal source duration.
+        while frames_written < n_est and last_pair is not None:
+            if cancel.is_set():
+                raise OperationCancelled()
+            emit_frame(fh, frames_written, last_pair[0], last_pair[1])
     finally:
         if audio_executor is not None:
             audio_executor.shutdown(wait=True)
+        if fh is not None:
+            fh.close()
         reader.close()
 
     if frames_written == 0:
         raise RuntimeError("Не удалось прочитать ни одного кадра из видео.")
 
     duration = frames_written * tx_std.frame_time
-    meta = {
-        "sample_rate": fs,
-        "iq_bits": settings.iq_bits,
-        "scale": scale,
-        "frames": frames_written,
-        "frame_samples": frame_samples,
-        "duration": duration,
-        "tx_standard": tx_std.key,
-        "tx_color": tx_color.system.value,
-        "lines": tx_std.lines,
-        "has_audio": bool(settings.has_audio and audio is not None),
-        "sound_offset_mhz": tx_std.sound_offset_mhz,
-        "sample_format": "interleaved_iq",
-    }
-    with open(iq_path.with_suffix(".json"), "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, ensure_ascii=False, indent=2)
+    meta["frames"] = frames_written
+    meta["duration"] = duration
+    if sink is None:
+        with open(iq_path.with_suffix(".json"), "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False, indent=2)
     bits_text = "16 бит" if settings.iq_bits == 16 else "8 бит"
-    log(f"Записано IQ: {frames_written} кадров, {duration:.3f} с, {bits_text}.")
+    if sink is None:
+        log(f"Записано IQ: {frames_written} кадров, {duration:.3f} с, {bits_text}.")
     return meta
 
 
@@ -501,12 +570,20 @@ def _receive(
     log: Callable[[str], None],
     progress: Callable[[int, str], None],
     cancel: threading.Event,
+    source: Optional[Iterable[np.ndarray]] = None,
+    total_hint: Optional[int] = None,
 ) -> Tuple[Path, Path, str, int]:
     fs = int(meta["sample_rate"])
     bits = int(meta["iq_bits"])
     scale = float(meta["scale"])
     dtype = "<i2" if bits == 16 else np.int8
-    total_expected = int(meta["frames"]) * int(meta["frame_samples"])
+    frame_samples = int(meta["frame_samples"])
+    frames_hint = int(meta.get("frames") or 0)
+    if frames_hint <= 0:
+        frames_hint = int(meta.get("estimated_frames") or 0)
+    total_expected = frame_samples * max(1, frames_hint)
+    if total_hint is not None:
+        total_expected = int(total_hint)
 
     rx_std = settings.rx_std_obj
     rx_color = settings.rx_color_obj
@@ -550,48 +627,58 @@ def _receive(
 
     video_path = temp_dir / "video.mp4"
     chunk_samples = max(4096, int(fs * 0.20))
+    rx_base = 20 if source is not None else 45
     processed = 0
     written_frames = 0
     iq_path = temp_dir / "iq.i16" if bits == 16 else temp_dir / "iq.i8"
     use_nvenc = nvenc_available()
     log(f"Кодек промежуточного видео: {'NVENC' if use_nvenc else 'libx264'}")
 
-    try:
+    def chunk_source():
+        if source is not None:
+            yield from source
+            return
         with open(iq_path, "rb", buffering=1024 * 1024) as iq_fh:
-            with RawVideoEncoder(
-                video_path,
-                out_w,
-                out_h,
-                settings.output_fps,
-                use_nvenc=use_nvenc,
-            ) as encoder:
-                while processed < total_expected:
-                    if cancel.is_set():
-                        raise OperationCancelled()
-                    iq = _read_iq_chunk(iq_fh, chunk_samples, dtype, scale)
-                    if iq.size == 0:
-                        break
-                    start = processed
-                    comp_full, comp_luma, iq_shift = front.process_chunk(iq, start)
-                    if audio_executor is not None:
-                        audio_futures.append(
-                            audio_executor.submit(process_audio, iq_shift, start)
-                        )
-                    if vhs_video is not None:
-                        comp_full, comp_luma = vhs_video.process(comp_full, comp_luma)
-                    fields = video.feed(comp_full, comp_luma, start)
-                    for _field_idx, frame in fields:
-                        encoder.write(frame)
-                        written_frames += 1
-                    while len(audio_futures) > 1:
-                        audio_futures.pop(0).result()
-                    processed += iq.size
-                    pct = 45 + int(50 * processed / max(1, total_expected))
-                    progress(min(95, pct), f"Приём: {processed/fs:.2f} / {total_expected/fs:.2f} с")
-                # Flush the last partial field.
-                for _field_idx, frame in video.flush(processed):
+            while processed < total_expected:
+                iq = _read_iq_chunk(iq_fh, chunk_samples, dtype, scale)
+                if iq.size == 0:
+                    break
+                yield iq
+
+    try:
+        with RawVideoEncoder(
+            video_path,
+            out_w,
+            out_h,
+            settings.output_fps,
+            use_nvenc=use_nvenc,
+        ) as encoder:
+            for iq in chunk_source():
+                if cancel.is_set():
+                    raise OperationCancelled()
+                start = processed
+                comp_full, comp_luma, iq_shift = front.process_chunk(iq, start)
+                if audio_executor is not None:
+                    audio_futures.append(
+                        audio_executor.submit(process_audio, iq_shift, start)
+                    )
+                if vhs_video is not None:
+                    comp_full, comp_luma = vhs_video.process(comp_full, comp_luma)
+                fields = video.feed(comp_full, comp_luma, start)
+                for _field_idx, frame in fields:
                     encoder.write(frame)
                     written_frames += 1
+                while len(audio_futures) > 1:
+                    audio_futures.pop(0).result()
+                processed += iq.size
+                pct = rx_base + int(
+                    (95 - rx_base) * processed / max(1, total_expected)
+                )
+                progress(min(95, pct), f"Приём: {processed/fs:.2f} / {total_expected/fs:.2f} с")
+            # Flush the last partial field.
+            for _field_idx, frame in video.flush(processed):
+                encoder.write(frame)
+                written_frames += 1
     finally:
         if audio_executor is not None:
             for future in audio_futures:
@@ -648,19 +735,90 @@ def render(
     output.parent.mkdir(parents=True, exist_ok=True)
 
     prepare_temp_dir()
-    _check_space(settings, log)
     progress(1, "Подготовка")
     log(settings.summary())
+    log("Потоковая обработка: IQ не пишется на диск, передача и приём идут параллельно.")
 
     start_time = time.time()
     with TempWorkspace("secum_") as temp_dir:
         iq_path = temp_dir / ("iq.i16" if settings.iq_bits == 16 else "iq.i8")
-        meta = _transmit(settings, iq_path, log, progress, cancel)
-        log(f"Тракт передатчика готов за {time.time() - start_time:.1f} с")
-        progress(45, "IQ записан, начинаю приём")
-        video_path, audio_raw_path, audio_mode, audio_rate = _receive(
-            settings, meta, temp_dir, log, progress, cancel
+        tx_std = settings.tx_std_obj
+        fs = tx_sample_rate(tx_std, settings.tx_color_obj)
+        chunk_samples = max(4096, int(fs * 0.20))
+        n_est = max(1, int(round(settings.duration * tx_std.fps)))
+        total_hint = n_est * int(round(tx_std.frame_time * fs))
+
+        frame_queue: "queue.Queue" = queue.Queue(maxsize=8)
+        abort = threading.Event()
+        meta_holder = {}
+        meta_ready = threading.Event()
+        producer_errors: List[BaseException] = []
+
+        def publish_meta(header: dict) -> None:
+            meta_holder["meta"] = header
+            meta_ready.set()
+
+        def producer() -> None:
+            try:
+                final_meta = _transmit(
+                    settings,
+                    iq_path,
+                    log,
+                    progress,
+                    cancel,
+                    sink=lambda iq: _put_iq(frame_queue, iq, cancel, abort),
+                    on_meta=publish_meta,
+                )
+                meta_holder["final"] = final_meta
+            except BaseException as exc:  # propagate to the render thread
+                producer_errors.append(exc)
+            finally:
+                meta_ready.set()
+                while not (abort.is_set() or cancel.is_set()):
+                    try:
+                        frame_queue.put(None, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+
+        producer_thread = threading.Thread(
+            target=producer, name="secum-tx", daemon=True
         )
+        producer_thread.start()
+        meta_ready.wait()
+        if "meta" not in meta_holder:
+            producer_thread.join()
+            if producer_errors:
+                raise producer_errors[0]
+            raise RuntimeError("Передатчик не смог начать работу.")
+        meta = meta_holder["meta"]
+
+        receive_error: Optional[BaseException] = None
+        result = None
+        try:
+            result = _receive(
+                settings,
+                meta,
+                temp_dir,
+                log,
+                progress,
+                cancel,
+                source=_queued_iq(frame_queue, chunk_samples, cancel, abort),
+                total_hint=total_hint,
+            )
+        except BaseException as exc:
+            receive_error = exc
+            abort.set()
+        finally:
+            producer_thread.join()
+
+        if producer_errors:
+            raise producer_errors[0]
+        if receive_error is not None:
+            raise receive_error
+        assert result is not None
+        video_path, audio_raw_path, audio_mode, audio_rate = result
+        log(f"Тракт передатчика готов за {time.time() - start_time:.1f} с")
         progress(96, "Сборка итогового файла")
         final_tmp = temp_dir / f"final{output.suffix.lower()}"
         mux_final(
@@ -723,7 +881,9 @@ def preview_frame(
         f"({target_time:.3f} с)"
     )
 
-    comp_gen = CompositeGenerator(tx_std, tx_color, fs)
+    comp_gen = CompositeGenerator(
+        tx_std, tx_color, fs, use_gpu=settings.use_cuda and gpu.available()
+    )
     vsb = VSBFilter(tx_std, fs, comp_gen.geom.frame_samples)
     channel = ChannelSimulator(settings, fs, use_gpu=settings.use_cuda and gpu.available())
     field_mode = _source_field_mode(settings, tx_std)

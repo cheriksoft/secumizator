@@ -535,8 +535,20 @@ class RawVideoEncoder:
 
     def __exit__(self, exc_type, exc, tb):
         if exc_type is not None:
+            # Close the pipe explicitly: leaving it to garbage collection can
+            # flush into a dead process and print an "Exception ignored" noise
+            # at interpreter shutdown (for example after user cancellation).
+            if self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.close()
+                except Exception:
+                    pass
             try:
                 self.proc.kill()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=30)
             except Exception:
                 pass
             self._err.close()

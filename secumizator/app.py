@@ -22,7 +22,7 @@ from .pipeline import (
     preview_frame,
     render,
 )
-from .settings import RenderSettings, estimate_iq_bytes
+from .settings import RenderSettings
 from .standards import ColorSystem, STANDARDS, get_standard, standard_choices
 
 
@@ -287,18 +287,6 @@ def fmt_time(t: float) -> str:
     m = int(t // 60)
     s = t - m * 60
     return f"{m:02d}:{s:06.3f}"
-
-
-def fmt_size(n: int) -> str:
-    if n <= 0:
-        return "0 Б"
-    if n < 1024:
-        return f"{n} Б"
-    if n < 1024 ** 2:
-        return f"{n / 1024:.1f} КБ"
-    if n < 1024 ** 3:
-        return f"{n / 1024**2:.1f} МБ"
-    return f"{n / 1024**3:.2f} ГБ"
 
 
 # ---------------------------------------------------------------------------
@@ -990,14 +978,6 @@ class MainWindow(QMainWindow):
         self.snr_label.setText(
             f"SNR ≈ {snr:.1f} дБ · эфир: {tx.key}/{self.tx_color_combo.currentData()}{tape}"
         )
-        duration = self.media_info.duration if self.media_info else 0.0
-        tmp = RenderSettings(
-            duration=duration,
-            tx_standard=tx.key,
-            tx_color=self.tx_color_combo.currentData() or "SECAM",
-            iq_bits=self.iq_combo.currentData() or 16,
-        )
-        bytes_est = estimate_iq_bytes(tmp)
         free = 0
         try:
             import shutil
@@ -1006,7 +986,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         suffix = f" · свободно {free/1024**3:.1f} ГБ" if free else ""
-        self.size_label.setText(f"IQ ~ {fmt_size(bytes_est)}{suffix}")
+        self.size_label.setText(f"поток · IQ на диск не пишется{suffix}")
 
     def reset_distortions(self) -> None:
         self.s_distance.set_value(20)

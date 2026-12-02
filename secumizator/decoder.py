@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 from scipy import fft as sp_fft, signal
 
+from . import gpu
 from .composite import BLANK_LEVEL, FrameGeometry, make_geometry
 from .settings import RenderSettings
 from .standards import ColorSystem
@@ -47,6 +48,11 @@ def _take_or_blank(
     fill: float = BLANK_LEVEL,
 ) -> np.ndarray:
     rel = idx - int(buf_start)
+    # Fast path: line windows are contiguous and increasing, so checking the
+    # two corners proves that every sample is inside the buffer.  Most fields
+    # take this path; the masked fallback only runs at the buffer boundaries.
+    if idx.size and rel[0, 0] >= 0 and rel[-1, -1] < buf.size:
+        return np.asarray(buf[rel], dtype=np.float32)
     out = np.full(idx.shape, fill, dtype=np.float32)
     valid = (rel >= 0) & (rel < buf.size)
     if np.any(valid):
@@ -103,8 +109,79 @@ class ReceiverFrontEnd:
         self.mixer_phase = 0.0
         self.n_processed = 0
 
+        self.use_gpu = bool(settings.use_cuda and gpu.available())
+        self._cs_signal = None
+        self._video_sos_gpu = None
+        self._luma_notch_gpu = None
+        self._luma_sos_gpu = None
+        self._video_zi_gpu = None
+        self._luma_zi_gpu = None
+        self._luma_lp_zi_gpu = None
+        if self.use_gpu:
+            try:
+                from cupyx.scipy import signal as cs_signal
+
+                cp = gpu.cupy()
+                self._cs_signal = cs_signal
+                self._video_sos_gpu = cp.asarray(self.video_sos)
+                self._luma_notch_gpu = cp.asarray(self.luma_notch)
+                self._luma_sos_gpu = cp.asarray(self.luma_sos)
+                # cupyx uses SciPy's (n_sections, 4) state layout for 1-D input.
+                self._video_zi_gpu = cp.zeros(
+                    (self.video_sos.shape[0], 4), dtype=cp.float64
+                )
+                self._luma_zi_gpu = cp.zeros(
+                    (self.luma_notch.shape[0], 4), dtype=cp.float64
+                )
+                self._luma_lp_zi_gpu = cp.zeros(
+                    (self.luma_sos.shape[0], 4), dtype=cp.float64
+                )
+            except Exception:
+                self.use_gpu = False
+                self._cs_signal = None
+
     def process_chunk(self, iq: np.ndarray, start_sample: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         n = iq.size
+        if self.use_gpu:
+            cp = gpu.cupy()
+            x = cp.asarray(iq, dtype=cp.complex64)
+            if self.offset != 0.0:
+                phase = self.mixer_phase + (
+                    2.0 * math.pi * self.offset / self.fs
+                ) * cp.arange(n, dtype=cp.float64)
+                x = (x * cp.exp(-1j * phase)).astype(cp.complex64)
+                self.mixer_phase = float(
+                    (self.mixer_phase + 2.0 * math.pi * self.offset * n / self.fs)
+                    % (2.0 * math.pi)
+                )
+                iq_shift = cp.asnumpy(x)
+            else:
+                iq_shift = np.asarray(iq, dtype=np.complex64)
+
+            rf = x.real.astype(cp.float32)
+            comp_full, self._video_zi_gpu = self._cs_signal.sosfilt(
+                self._video_sos_gpu, rf, zi=self._video_zi_gpu
+            )
+            comp_full = comp_full.astype(cp.float32)
+            if self.rx_std.negative_modulation:
+                # Negative vision modulation: sync is the maximum carrier.  A
+                # synchronous detector recovers an inverted picture; restore
+                # the composite polarity before AGC and colour decoding.
+                comp_full = 1.0 - comp_full
+
+            notched, self._luma_zi_gpu = self._cs_signal.sosfilt(
+                self._luma_notch_gpu, comp_full, zi=self._luma_zi_gpu
+            )
+            comp_luma, self._luma_lp_zi_gpu = self._cs_signal.sosfilt(
+                self._luma_sos_gpu, notched, zi=self._luma_lp_zi_gpu
+            )
+            self.n_processed += n
+            return (
+                cp.asnumpy(comp_full),
+                cp.asnumpy(comp_luma),
+                iq_shift,
+            )
+
         if self.offset != 0.0:
             phase = self.mixer_phase + (2.0 * math.pi * self.offset / self.fs) * np.arange(n, dtype=np.float64)
             iq_shift = (iq * np.exp(-1j * phase)).astype(np.complex64)
@@ -175,12 +252,6 @@ class VideoDecoder:
         self._r_x1 = np.clip(x0 + 1, 0, n - 1)
         self._r_frac = (x - x0).astype(np.float32)
 
-        self.buf_full: Optional[np.ndarray] = None
-        self.buf_luma: Optional[np.ndarray] = None
-        self.buf_start = 0
-        self.next_field = int(math.ceil(self.time_offset * self.field_rate - 1e-9))
-        self.next_field = max(0, self.next_field)
-
         self.chroma_mask = _lowpass_mask(
             self.geom.active_n, self.fs, 1.15e6, 0.5e6, order=4
         )
@@ -189,6 +260,24 @@ class VideoDecoder:
         )
         self.secam_prev_u = np.zeros(self.geom.active_n, dtype=np.float32)
         self.secam_prev_v = np.zeros(self.geom.active_n, dtype=np.float32)
+
+        self.use_gpu = bool(settings.use_cuda and gpu.available())
+        self._cp = gpu.cupy() if self.use_gpu else None
+        self._chroma_mask_gpu = None
+        self._secam_mask_gpu = None
+        if self.use_gpu:
+            try:
+                self._chroma_mask_gpu = self._cp.asarray(self.chroma_mask)
+                self._secam_mask_gpu = self._cp.asarray(self.secam_mask)
+            except Exception:
+                self.use_gpu = False
+                self._cp = None
+
+        self.buf_full: Optional[np.ndarray] = None
+        self.buf_luma: Optional[np.ndarray] = None
+        self.buf_start = 0
+        self.next_field = int(math.ceil(self.time_offset * self.field_rate - 1e-9))
+        self.next_field = max(0, self.next_field)
         self._jitter_rng_seed = int(settings.seed)
 
     # -- buffer management -------------------------------------------------
@@ -475,6 +564,10 @@ class VideoDecoder:
         global_lines: np.ndarray,
         norm_scale: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray]:
+        if self.use_gpu:
+            return self._decode_pal_ntsc_gpu(
+                c, full_seg, t_active, global_lines, norm_scale
+            )
         g = self.geom
         color = self.rx_color
         L, n = c.shape
@@ -539,12 +632,137 @@ class VideoDecoder:
             v = v * s[:, None]
         return u, v
 
+    def _decode_pal_ntsc_gpu(
+        self,
+        c: np.ndarray,
+        full_seg: np.ndarray,
+        t_active: np.ndarray,
+        global_lines: np.ndarray,
+        norm_scale: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        cp = self._cp
+        g = self.geom
+        color = self.rx_color
+        L, n = c.shape
+        b0 = g.sync_n + g.burst_start
+        b1 = b0 + self.burst_n
+        burst = full_seg[:, b0:b1].astype(np.float64)
+        burst = burst - np.mean(burst, axis=1, keepdims=True)
+        t_burst = (
+            (t_active[:, 0] - (g.active_offset / self.fs))[:, None]
+            + (np.arange(self.burst_n, dtype=np.float64)[None, :] / self.fs)
+            + (b0 / self.fs)
+        )
+        ph_b = 2.0 * math.pi * color.fsc * t_burst
+        B = np.sum(burst * np.exp(-1j * ph_b), axis=1)
+        burst_amp = (2.0 * np.abs(B) / max(1, self.burst_n)).astype(np.float32)
+        phases = np.angle(B).astype(np.float64)
+        valid = burst_amp > 0.012
+        gl = np.round(global_lines).astype(np.int64)
+        if color.system is ColorSystem.PAL:
+            ph_nom = np.radians(135.0 + 90.0 * (gl & 1)).astype(np.float64)
+        else:
+            ph_nom = np.full(L, math.pi, dtype=np.float64)
+        ph = np.empty(L, dtype=np.float64)
+        theta_est = 0.0
+        for i in range(L):
+            if valid[i]:
+                d = phases[i] - ph_nom[i] - theta_est
+                d = math.atan2(math.sin(d), math.cos(d))
+                theta_est += 0.25 * d
+                ph[i] = phases[i]
+            else:
+                ph[i] = ph_nom[i] + theta_est
+        gain = np.ones(L, dtype=np.float32)
+        denom = np.maximum(burst_amp[valid] * norm_scale[valid], 1e-6)
+        gain[valid] = np.clip(0.15 / denom, 0.5, 4.0)
+
+        phase = 2.0 * math.pi * color.fsc * t_active
+        c_gpu = cp.asarray(c, dtype=cp.complex64)
+        phase_gpu = cp.asarray(phase, dtype=cp.float64)
+        ph_gpu = cp.asarray(ph, dtype=cp.float64)
+        demod = c_gpu * cp.exp(
+            -1j * (phase_gpu + ph_gpu[:, None])
+        ).astype(cp.complex64)
+        spec = cp.fft.fft(demod, axis=1)
+        spec *= self._chroma_mask_gpu[None, :]
+        demod = cp.fft.ifft(spec, axis=1)
+        a = 2.0 * demod * cp.exp(
+            1j * cp.asarray(ph_nom, dtype=cp.float64)[:, None]
+        ).astype(cp.complex64)
+        # The transmitter used a chroma coefficient of 0.45; undo it after
+        # ACC so the returned U/V are standard BT.601 colour differences.
+        chroma_gain = gain / 0.45
+        v = cp.asnumpy(a.real.astype(cp.float32)) * chroma_gain[:, None]
+        u = cp.asnumpy((-a.imag).astype(cp.float32)) * chroma_gain[:, None]
+        if color.system is ColorSystem.PAL:
+            s = np.where((gl & 1) == 0, 1.0, -1.0).astype(np.float32)
+            v = v * s[:, None]
+        return u, v
+
+    def _decode_secam_gpu(
+        self,
+        c: np.ndarray,
+        t_active: np.ndarray,
+        global_lines: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        cp = self._cp
+        color = self.rx_color
+        L, n = c.shape
+        gl = np.round(global_lines).astype(np.int64)
+        parity = (gl & 1)
+        centers = np.where(parity == 0, color.secam_db, color.secam_dr).astype(np.float64)
+        deviations = np.where(
+            parity == 0, color.secam_dev_db, color.secam_dev_dr
+        ).astype(np.float64)
+        c_gpu = cp.asarray(c, dtype=cp.complex64)
+        ta_gpu = cp.asarray(t_active, dtype=cp.float64)
+        centers_gpu = cp.asarray(centers, dtype=cp.float64)
+        mix = cp.exp(-1j * 2.0 * math.pi * centers_gpu[:, None] * ta_gpu)
+        base = c_gpu * mix.astype(cp.complex64)
+        spec = cp.fft.fft(base, axis=1)
+        spec *= self._secam_mask_gpu[None, :]
+        base = cp.fft.ifft(spec, axis=1)
+        d = base[:, 1:] * cp.conj(base[:, :-1])
+        freq_gpu = cp.angle(d) / (2.0 * math.pi / self.fs)
+        dev_gpu = cp.asarray(deviations, dtype=cp.float64)[:, None]
+        m = cp.concatenate(
+            [freq_gpu[:, :1] / dev_gpu, freq_gpu / dev_gpu], axis=1
+        ).astype(cp.float32)
+        m = cp.clip(m, -1.6, 1.6)
+        u_line = (m / cp.float32(1.5)) * cp.float32(0.492)
+        v_line = (-m / cp.float32(1.9)) * cp.float32(0.877)
+
+        # One-line SECAM delay (even/odd line pairs), kept on the GPU.
+        prev_u = cp.concatenate(
+            [
+                cp.asarray(self.secam_prev_u[None], dtype=cp.float32),
+                u_line[:-1],
+            ],
+            axis=0,
+        )
+        prev_v = cp.concatenate(
+            [
+                cp.asarray(self.secam_prev_v[None], dtype=cp.float32),
+                v_line[:-1],
+            ],
+            axis=0,
+        )
+        even = cp.asarray(parity == 0)[:, None]
+        u = cp.where(even, u_line, prev_u)
+        v = cp.where(even, prev_v, v_line)
+        self.secam_prev_u = cp.asnumpy(u[-1])
+        self.secam_prev_v = cp.asnumpy(v[-1])
+        return cp.asnumpy(u), cp.asnumpy(v)
+
     def _decode_secam(
         self,
         c: np.ndarray,
         t_active: np.ndarray,
         global_lines: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray]:
+        if self.use_gpu:
+            return self._decode_secam_gpu(c, t_active, global_lines)
         color = self.rx_color
         L, n = c.shape
         gl = np.round(global_lines).astype(np.int64)
@@ -608,6 +826,7 @@ class AudioDecoder:
         self.f_sound = self.tx_std.sound_offset_mhz * 1e6
         self.deviation = self.tx_std.sound_deviation_khz * 1e3
         self.fs_dec = self.fs / float(self.DECIM)
+        self.use_gpu = bool(settings.use_cuda and gpu.available())
 
         # Complex low-pass around the sound carrier.
         self.audio_cutoff = 125e3
@@ -615,6 +834,31 @@ class AudioDecoder:
             4, self.audio_cutoff, btype="low", fs=self.fs, output="sos"
         )
         self.audio_zi = np.zeros((self.audio_sos.shape[0], 2), dtype=np.complex128)
+        self._cs_signal = None
+        self._audio_sos_gpu = None
+        self._audio_zi_gpu = None
+        self._audio_zi_gpu_i = None
+        self._prev_base_gpu = None
+        if self.use_gpu:
+            try:
+                from cupyx.scipy import signal as cs_signal
+
+                cp = gpu.cupy()
+                self._cs_signal = cs_signal
+                self._audio_sos_gpu = cp.asarray(self.audio_sos)
+                # cupyx.scipy.signal.sosfilt uses SciPy's (n_sections, 4)
+                # state layout for one-dimensional real input.
+                self._audio_zi_gpu = cp.zeros(
+                    (self.audio_sos.shape[0], 4), dtype=cp.float64
+                )
+                self._audio_zi_gpu_i = cp.zeros(
+                    (self.audio_sos.shape[0], 4), dtype=cp.float64
+                )
+            except Exception:
+                self.use_gpu = False
+                self._cs_signal = None
+                self._audio_sos_gpu = None
+                self._audio_zi_gpu = None
 
         # Audio-domain filters at the decimated rate.
         self.hp_sos = signal.butter(2, 80.0, btype="high", fs=self.fs_dec, output="sos")
@@ -635,34 +879,75 @@ class AudioDecoder:
 
     def process(self, iq_shift: np.ndarray, start_sample: int) -> np.ndarray:
         n = iq_shift.size
-        phase = self.mixer_phase + (2.0 * math.pi * self.f_sound / self.fs) * np.arange(n, dtype=np.float64)
-        base = iq_shift * np.exp(-1j * phase).astype(np.complex64)
-        self.mixer_phase = float(
-            (self.mixer_phase + 2.0 * math.pi * self.f_sound * n / self.fs) % (2.0 * math.pi)
-        )
-        base, self.audio_zi = signal.sosfilt(self.audio_sos, base, zi=self.audio_zi)
-
-        # Decimate with a persistent phase so chunks concatenate seamlessly.
-        rem = self.total_in % self.DECIM
-        first = (-rem) % self.DECIM
-        dec = base[first:: self.DECIM]
-        self.total_in += n
-        if dec.size == 0:
-            return np.zeros(0, dtype=np.float32)
-
-        if self.prev_base is None:
-            joined = dec
-            diff = joined[1:] * np.conj(joined[:-1])
-            freq = np.angle(diff) / (2.0 * math.pi / self.fs_dec)
-            audio = np.empty(dec.size, dtype=np.float32)
-            audio[0] = 0.0
-            audio[1:] = (freq / self.deviation).astype(np.float32)
+        if self.use_gpu:
+            cp = gpu.cupy()
+            x = cp.asarray(iq_shift, dtype=cp.complex64)
+            omega = 2.0 * math.pi * self.f_sound / self.fs
+            phase = self.mixer_phase + omega * cp.arange(n, dtype=cp.float64)
+            base = x * cp.exp(-1j * phase).astype(cp.complex64)
+            self.mixer_phase = float(
+                (self.mixer_phase + omega * n) % (2.0 * math.pi)
+            )
+            # cupyx sosfilt does not support complex input; filter I/Q
+            # separately with real-valued states.
+            base_r, self._audio_zi_gpu = self._cs_signal.sosfilt(
+                self._audio_sos_gpu, base.real, zi=self._audio_zi_gpu
+            )
+            base_i, self._audio_zi_gpu_i = self._cs_signal.sosfilt(
+                self._audio_sos_gpu, base.imag, zi=self._audio_zi_gpu_i
+            )
+            base = base_r + 1j * base_i
+            rem = self.total_in % self.DECIM
+            first = (-rem) % self.DECIM
+            dec = base[first:: self.DECIM]
+            self.total_in += n
+            if dec.size == 0:
+                return np.zeros(0, dtype=np.float32)
+            if self._prev_base_gpu is None:
+                joined = dec
+                diff = joined[1:] * cp.conj(joined[:-1])
+                freq = cp.angle(diff) / (2.0 * math.pi / self.fs_dec)
+                audio_gpu = cp.empty(dec.size, dtype=cp.float32)
+                audio_gpu[0] = 0.0
+                audio_gpu[1:] = (freq / self.deviation).astype(cp.float32)
+            else:
+                joined = cp.concatenate(
+                    [self._prev_base_gpu.reshape(1), dec]
+                )
+                diff = joined[1:] * cp.conj(joined[:-1])
+                freq = cp.angle(diff) / (2.0 * math.pi / self.fs_dec)
+                audio_gpu = (freq / self.deviation).astype(cp.float32)
+            self._prev_base_gpu = dec[-1].copy()
+            audio = cp.asnumpy(audio_gpu)
         else:
-            joined = np.concatenate([self.prev_base[None], dec])
-            diff = joined[1:] * np.conj(joined[:-1])
-            freq = np.angle(diff) / (2.0 * math.pi / self.fs_dec)
-            audio = (freq / self.deviation).astype(np.float32)
-        self.prev_base = dec[-1].copy()
+            phase = self.mixer_phase + (2.0 * math.pi * self.f_sound / self.fs) * np.arange(n, dtype=np.float64)
+            base = iq_shift * np.exp(-1j * phase).astype(np.complex64)
+            self.mixer_phase = float(
+                (self.mixer_phase + 2.0 * math.pi * self.f_sound * n / self.fs) % (2.0 * math.pi)
+            )
+            base, self.audio_zi = signal.sosfilt(self.audio_sos, base, zi=self.audio_zi)
+
+            # Decimate with a persistent phase so chunks concatenate seamlessly.
+            rem = self.total_in % self.DECIM
+            first = (-rem) % self.DECIM
+            dec = base[first:: self.DECIM]
+            self.total_in += n
+            if dec.size == 0:
+                return np.zeros(0, dtype=np.float32)
+
+            if self.prev_base is None:
+                joined = dec
+                diff = joined[1:] * np.conj(joined[:-1])
+                freq = np.angle(diff) / (2.0 * math.pi / self.fs_dec)
+                audio = np.empty(dec.size, dtype=np.float32)
+                audio[0] = 0.0
+                audio[1:] = (freq / self.deviation).astype(np.float32)
+            else:
+                joined = np.concatenate([self.prev_base[None], dec])
+                diff = joined[1:] * np.conj(joined[:-1])
+                freq = np.angle(diff) / (2.0 * math.pi / self.fs_dec)
+                audio = (freq / self.deviation).astype(np.float32)
+            self.prev_base = dec[-1].copy()
 
         # Remove the FM carrier offset / DC and de-emphasise.
         audio, self.hp_zi = signal.sosfilt(self.hp_sos, audio, zi=self.hp_zi)
