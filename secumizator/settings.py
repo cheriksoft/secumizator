@@ -42,6 +42,9 @@ class RenderSettings:
     vhs_mode: str = "off"          # off / sp / lp / ep / svhs
     vhs_noise: float = 25.0        # tape wear / noise, 0..100
 
+    # SECAM decoder character: colour flares at vertical colour transitions.
+    secam_flare: float = 30.0      # 0..100
+
     # Frame-rate conversion when source fps != transmitter fps.
     # Blend is the fast, robust temporal interpolation used by default; mci
     # is available for difficult standards conversions but is much slower.
@@ -95,6 +98,8 @@ class RenderSettings:
             raise ValueError("Перегрузка должна быть в диапазоне 0..100.")
         if not (0.0 <= float(self.vhs_noise) <= 100.0):
             raise ValueError("Износ/шум VHS должен быть в диапазоне 0..100.")
+        if not (0.0 <= float(self.secam_flare) <= 100.0):
+            raise ValueError("СЕКАМ-факелы должны быть в диапазоне 0..100.")
         if self.vhs_mode not in ("off", "sp", "lp", "ep", "svhs"):
             raise ValueError("Неизвестный режим VHS.")
         if self.frame_interp not in ("blend", "mci", "off"):
@@ -148,13 +153,16 @@ class RenderSettings:
         tx = self.tx_std_obj
         rx = self.rx_std_obj
         tape = "" if self.vhs_mode == "off" else f" | VHS {self.vhs_mode.upper()}"
+        flare = ""
+        if self.rx_color_obj.is_secam and self.secam_flare > 0:
+            flare = f" | SECAM-факелы {self.secam_flare:.0f}%"
         return (
             f"TX {tx.key}/{self.tx_color} {tx.lines}i -> "
             f"RX {rx.key}/{self.rx_color} {rx.lines}i | "
             f"SNR ~ {self.snr_db:.1f} дБ | "
             f"сдвиг {self.freq_offset_khz:+.0f} кГц | "
             f"шум {self.noise:.0f}% | эхо {self.ghosting:.0f}% | "
-            f"перегрузка {self.overload:.0f}%{tape}"
+            f"перегрузка {self.overload:.0f}%{tape}{flare}"
         )
 
 

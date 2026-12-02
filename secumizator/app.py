@@ -497,6 +497,13 @@ class MainWindow(QMainWindow):
             "Сдвиг декодера по частоте", -1000, 1000, 0, "кГц", decimals=0, signed=True
         )
         self.s_jitter = LabeledSlider("Дрожание синхронизации", 0, 100, 0, "%", decimals=0)
+        self.s_secam_flare = LabeledSlider(
+            "СЕКАМ-факелы (цветовые)", 0, 100, 30, "%", decimals=0
+        )
+        self.s_secam_flare.setToolTip(
+            "Цветные шлейфы и перерегулирование на вертикальных переходах "
+            "SECAM. 0 — выключено, больше — заметнее факелы."
+        )
         for s in (
             self.s_distance,
             self.s_noise,
@@ -507,6 +514,7 @@ class MainWindow(QMainWindow):
             self.s_bandwidth,
             self.s_offset,
             self.s_jitter,
+            self.s_secam_flare,
         ):
             dl.addWidget(s)
 
@@ -742,6 +750,7 @@ class MainWindow(QMainWindow):
             self.s_bandwidth,
             self.s_offset,
             self.s_jitter,
+            self.s_secam_flare,
             self.s_overload,
             self.s_vhs_noise,
         ):
@@ -756,6 +765,7 @@ class MainWindow(QMainWindow):
             self.s_bandwidth,
             self.s_offset,
             self.s_jitter,
+            self.s_secam_flare,
             self.s_overload,
             self.s_vhs_noise,
         ):
@@ -810,6 +820,7 @@ class MainWindow(QMainWindow):
             self.s_bandwidth,
             self.s_offset,
             self.s_jitter,
+            self.s_secam_flare,
             self.s_overload,
             self.s_vhs_noise,
         ):
@@ -998,6 +1009,7 @@ class MainWindow(QMainWindow):
         self.s_bandwidth.set_value(100)
         self.s_offset.set_value(0)
         self.s_jitter.set_value(0)
+        self.s_secam_flare.set_value(30)
         self.s_overload.set_value(0)
         self.s_vhs_noise.set_value(25)
         self.vhs_mode_combo.setCurrentIndex(0)
@@ -1022,6 +1034,7 @@ class MainWindow(QMainWindow):
             bandwidth=self.s_bandwidth.value(),
             sync_jitter=self.s_jitter.value(),
             freq_offset_khz=self.s_offset.value(),
+            secam_flare=self.s_secam_flare.value(),
             overload=self.s_overload.value(),
             vhs_mode=self.vhs_mode_combo.currentData() or "off",
             vhs_noise=self.s_vhs_noise.value(),
@@ -1281,6 +1294,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bandwidth", type=float, default=100.0, help="полоса приёмника, процентов")
     p.add_argument("--sync-jitter", type=float, default=0.0, help="дрожание синхронизации, 0..100")
     p.add_argument("--freq-offset", type=float, default=0.0, help="сдвиг декодера, кГц")
+    p.add_argument("--secam-flare", type=float, default=30.0,
+                   help="цветовые СЕКАМ-факелы на переходах, 0..100")
     p.add_argument("--overload", type=float, default=0.0, help="перегрузка/нелинейность, 0..100")
     p.add_argument("--vhs", choices=("off", "sp", "lp", "ep", "svhs"), default="off",
                    help="имитация VHS: off/sp/lp/ep/svhs")
@@ -1320,6 +1335,7 @@ def _settings_from_args(args) -> RenderSettings:
         bandwidth=args.bandwidth,
         sync_jitter=args.sync_jitter,
         freq_offset_khz=args.freq_offset,
+        secam_flare=args.secam_flare,
         overload=args.overload,
         vhs_mode=args.vhs,
         vhs_noise=args.vhs_noise,

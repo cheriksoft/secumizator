@@ -269,6 +269,17 @@ class VideoDecoder:
         self.seg_len = self.geom.active_offset + self.geom.active_n
         self.burst_n = self.geom.burst_n
         self.vhs = VHSProfile.from_settings(settings)
+
+        # SECAM FM chroma has a characteristic slow trailing transient on
+        # vertical colour edges ("flares").  A one-pole lag subtracted from
+        # the chroma gives an adjustable overshoot of the new colour.
+        self.secam_flare = max(
+            0.0, min(100.0, float(settings.secam_flare))
+        ) / 100.0
+        flare_tau = 2.2e-6
+        flare_a = math.exp(-1.0 / (flare_tau * self.fs))
+        self._flare_b = np.asarray([1.0 - flare_a], dtype=np.float64)
+        self._flare_a = np.asarray([1.0, -flare_a], dtype=np.float64)
         # Precomputed 720-pixel resampling of the native active line.
         n = self.geom.active_n
         x = np.linspace(0.0, n - 1.0, 720, dtype=np.float64)
@@ -290,10 +301,18 @@ class VideoDecoder:
         self._cp = gpu.cupy() if self.use_gpu else None
         self._chroma_mask_gpu = None
         self._secam_mask_gpu = None
+        self._cs_signal = None
+        self._flare_b_gpu = None
+        self._flare_a_gpu = None
         if self.use_gpu:
             try:
+                from cupyx.scipy import signal as cs_signal
+
+                self._cs_signal = cs_signal
                 self._chroma_mask_gpu = self._cp.asarray(self.chroma_mask)
                 self._secam_mask_gpu = self._cp.asarray(self.secam_mask)
+                self._flare_b_gpu = self._cp.asarray(self._flare_b)
+                self._flare_a_gpu = self._cp.asarray(self._flare_a)
             except Exception:
                 self.use_gpu = False
                 self._cp = None
@@ -1026,7 +1045,7 @@ class VideoDecoder:
         v = cp.where(even, prev_v, v_line)
         self._secam_prev_u_gpu = u[-1].copy()
         self._secam_prev_v_gpu = v[-1].copy()
-        return u, v
+        return self._apply_secam_flare_gpu(u, v)
 
     def _decode_secam_gpu(
         self,
@@ -1081,7 +1100,36 @@ class VideoDecoder:
         v = cp.where(even, prev_v, v_line)
         self.secam_prev_u = cp.asnumpy(u[-1])
         self.secam_prev_v = cp.asnumpy(v[-1])
+        u, v = self._apply_secam_flare_gpu(u, v)
         return cp.asnumpy(u), cp.asnumpy(v)
+
+    def _apply_secam_flare_cpu(self, u: np.ndarray, v: np.ndarray):
+        amount = self.secam_flare
+        if amount <= 0.0:
+            return u, v
+        u_lag = signal.lfilter(self._flare_b, self._flare_a, u, axis=1)
+        v_lag = signal.lfilter(self._flare_b, self._flare_a, v, axis=1)
+        return (
+            (u + amount * (u - u_lag)).astype(np.float32),
+            (v + amount * (v - v_lag)).astype(np.float32),
+        )
+
+    def _apply_secam_flare_gpu(self, u, v):
+        amount = self.secam_flare
+        if amount <= 0.0:
+            return u, v
+        cp = self._cp
+        u_lag = self._cs_signal.lfilter(
+            self._flare_b_gpu, self._flare_a_gpu, u, axis=1
+        )
+        v_lag = self._cs_signal.lfilter(
+            self._flare_b_gpu, self._flare_a_gpu, v, axis=1
+        )
+        scale = cp.float32(amount)
+        return (
+            (u + scale * (u - u_lag)).astype(cp.float32),
+            (v + scale * (v - v_lag)).astype(cp.float32),
+        )
 
     def _decode_secam(
         self,
@@ -1135,7 +1183,7 @@ class VideoDecoder:
         v[odd] = v_line[odd]
         self.secam_prev_u = u[-1].copy()
         self.secam_prev_v = v[-1].copy()
-        return u, v
+        return self._apply_secam_flare_cpu(u, v)
 
 
 # ---------------------------------------------------------------------------
