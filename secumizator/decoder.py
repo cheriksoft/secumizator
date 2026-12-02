@@ -60,6 +60,24 @@ def _take_or_blank(
     return out
 
 
+def _take_or_blank_gpu(
+    buf,
+    buf_start: int,
+    idx,
+    fill: float = BLANK_LEVEL,
+):
+    """CuPy version of :func:`_take_or_blank` for the GPU field decoder."""
+    cp = gpu.cupy()
+    rel = idx - int(buf_start)
+    if idx.size and rel[0, 0] >= 0 and rel[-1, -1] < buf.size:
+        return buf[rel]
+    flat = rel.ravel()
+    valid = (flat >= 0) & (flat < buf.size)
+    vals = cp.take(buf, cp.clip(flat, 0, buf.size - 1))
+    vals = cp.where(valid, vals, cp.float32(fill))
+    return vals.reshape(idx.shape)
+
+
 # ---------------------------------------------------------------------------
 # IF / video front end
 # ---------------------------------------------------------------------------
@@ -140,7 +158,12 @@ class ReceiverFrontEnd:
                 self.use_gpu = False
                 self._cs_signal = None
 
-    def process_chunk(self, iq: np.ndarray, start_sample: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def process_chunk(
+        self,
+        iq: np.ndarray,
+        start_sample: int,
+        gpu_output: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         n = iq.size
         if self.use_gpu:
             cp = gpu.cupy()
@@ -176,6 +199,8 @@ class ReceiverFrontEnd:
                 self._luma_sos_gpu, notched, zi=self._luma_lp_zi_gpu
             )
             self.n_processed += n
+            if gpu_output:
+                return comp_full, comp_luma, iq_shift
             return (
                 cp.asnumpy(comp_full),
                 cp.asnumpy(comp_luma),
@@ -273,6 +298,30 @@ class VideoDecoder:
                 self.use_gpu = False
                 self._cp = None
 
+        # Full GPU field decoding is used unless the VHS stage needs the
+        # composite signal on the CPU.  Without VHS, the receiver front end
+        # can hand the field decoder GPU buffers directly.
+        self.use_gpu_fields = bool(self.use_gpu and self.vhs is None)
+        self._gpu_seg_range = None
+        self._gpu_active_range = None
+        self._r_x0_gpu = None
+        self._r_x1_gpu = None
+        self._r_frac_gpu = None
+        self._secam_prev_u_gpu = None
+        self._secam_prev_v_gpu = None
+        if self.use_gpu_fields:
+            try:
+                cp = self._cp
+                self._gpu_seg_range = cp.arange(self.seg_len, dtype=cp.int64)
+                self._gpu_active_range = cp.arange(n, dtype=cp.float64)
+                self._r_x0_gpu = cp.asarray(self._r_x0)
+                self._r_x1_gpu = cp.asarray(self._r_x1)
+                self._r_frac_gpu = cp.asarray(self._r_frac)
+                self._secam_prev_u_gpu = cp.zeros(n, dtype=cp.float32)
+                self._secam_prev_v_gpu = cp.zeros(n, dtype=cp.float32)
+            except Exception:
+                self.use_gpu_fields = False
+
         self.buf_full: Optional[np.ndarray] = None
         self.buf_luma: Optional[np.ndarray] = None
         self.buf_start = 0
@@ -287,6 +336,8 @@ class VideoDecoder:
         comp_luma: np.ndarray,
         start_sample: int,
     ) -> List[Tuple[int, np.ndarray]]:
+        if self.use_gpu_fields:
+            return self._feed_gpu(comp_full, comp_luma, start_sample)
         start_sample = int(start_sample)
         if self.buf_full is None:
             self.buf_full = np.asarray(comp_full, dtype=np.float32).copy()
@@ -310,6 +361,38 @@ class VideoDecoder:
             self.buf_luma = np.concatenate(
                 [self.buf_luma, np.asarray(comp_luma, dtype=np.float32)]
             )
+        return self._decode_ready()
+
+    def _feed_gpu(
+        self,
+        comp_full,
+        comp_luma,
+        start_sample: int,
+    ) -> List[Tuple[int, np.ndarray]]:
+        cp = self._cp
+        full = (
+            comp_full
+            if isinstance(comp_full, cp.ndarray)
+            else cp.asarray(comp_full, dtype=cp.float32)
+        )
+        luma = (
+            comp_luma
+            if isinstance(comp_luma, cp.ndarray)
+            else cp.asarray(comp_luma, dtype=cp.float32)
+        )
+        start_sample = int(start_sample)
+        if self.buf_full is None:
+            self.buf_full = full.copy()
+            self.buf_luma = luma.copy()
+            self.buf_start = start_sample
+        else:
+            if start_sample > self.buf_start + self.buf_full.size:
+                gap = start_sample - (self.buf_start + self.buf_full.size)
+                pad = cp.full(gap, BLANK_LEVEL, dtype=cp.float32)
+                self.buf_full = cp.concatenate([self.buf_full, pad])
+                self.buf_luma = cp.concatenate([self.buf_luma, pad])
+            self.buf_full = cp.concatenate([self.buf_full, full])
+            self.buf_luma = cp.concatenate([self.buf_luma, luma])
         return self._decode_ready()
 
     def flush(self, end_sample: int) -> List[Tuple[int, np.ndarray]]:
@@ -359,6 +442,8 @@ class VideoDecoder:
 
     # -- field decoding ----------------------------------------------------
     def _decode_field(self, field_idx: int) -> np.ndarray:
+        if self.use_gpu_fields:
+            return self._decode_field_gpu(field_idx)
         g = self.geom
         std = self.rx_std
         color = self.rx_color
@@ -470,6 +555,135 @@ class VideoDecoder:
         if self.vhs is not None:
             rgb8 = self._vhs_field_artifacts(rgb8, rng)
         return np.repeat(rgb8, 2, axis=0)
+
+    def _decode_field_gpu(self, field_idx: int) -> np.ndarray:
+        cp = self._cp
+        g = self.geom
+        std = self.rx_std
+        color = self.rx_color
+        L = std.field_active_lines
+        n = g.active_n
+        odd = (field_idx & 1) != 0
+        line_offset = 0.5 if odd else 0.0
+        field_start = field_idx / self.field_rate
+        global_base = field_idx * (std.lines / 2.0)
+
+        rng = np.random.default_rng(self.settings.seed + field_idx * 7919)
+        sync_jitter = max(0.0, float(self.settings.sync_jitter)) / 100.0
+        noise_jitter = max(0.0, (25.0 - self.settings.snr_db) / 25.0)
+        jitter_frac = sync_jitter * 0.008 + noise_jitter * 0.004
+        if self.vhs is not None:
+            jitter_frac += self.vhs.jitter_line_frac
+        jitter_sigma = jitter_frac * std.line_time * self.fs
+        jitter = (
+            rng.normal(0.0, jitter_sigma, size=L)
+            if jitter_sigma > 1e-9
+            else np.zeros(L)
+        )
+        wow_time = 0.0
+        if self.vhs is not None:
+            wow_time = (
+                self.vhs.wow_line_frac
+                * std.line_time
+                * math.sin(2.0 * math.pi * 0.65 * field_idx / self.field_rate + 0.6)
+            )
+        lines = np.arange(L, dtype=np.float64)
+        line_times = (
+            field_start
+            + (std.vblank_lines + line_offset + lines) * std.line_time
+            + wow_time
+            + jitter / self.fs
+        )
+        line_starts = np.rint(
+            (line_times - self.time_offset) * self.fs
+        ).astype(np.int64)
+        global_lines = (
+            global_base + std.vblank_lines + line_offset + lines
+        )
+
+        seg_idx = cp.asarray(line_starts)[:, None] + self._gpu_seg_range[None, :]
+        full_seg = _take_or_blank_gpu(
+            self.buf_full, self.buf_start, seg_idx, BLANK_LEVEL
+        )
+        luma_seg = _take_or_blank_gpu(
+            self.buf_luma, self.buf_start, seg_idx, BLANK_LEVEL
+        )
+
+        # AGC / DC restoration.  Only the tiny sync/blank slices come back to
+        # the CPU, so percentile/median semantics match the CPU decoder.
+        s0 = min(4, max(1, g.sync_n // 4))
+        s1 = max(s0 + 2, g.sync_n - 4)
+        sync_level = np.percentile(
+            cp.asnumpy(full_seg[:, s0:s1]), 8, axis=1
+        ).astype(np.float32)
+        blank_level = np.median(
+            cp.asnumpy(full_seg[:, g.bp_blank_start:g.bp_blank_end]), axis=1
+        ).astype(np.float32)
+        denom = np.maximum(blank_level - sync_level, 0.025)
+        scale = np.clip(0.3 / denom, 0.25, 6.0).astype(np.float32)
+        sync_gpu = cp.asarray(sync_level, dtype=cp.float32)[:, None]
+        scale_gpu = cp.asarray(scale, dtype=cp.float32)[:, None]
+        full_norm = (full_seg - sync_gpu) * scale_gpu
+        luma_norm = (luma_seg - sync_gpu) * scale_gpu
+
+        a0 = g.active_offset
+        a1 = a0 + n
+        full_a = full_norm[:, a0:a1]
+        luma_a = luma_norm[:, a0:a1]
+        y = (luma_a - cp.float32(BLANK_LEVEL)) * cp.float32(1.0 / 0.7)
+        c = full_a - luma_a
+        y = cp.clip(y, 0.0, 1.0).astype(cp.float32)
+
+        t_active = cp.asarray(line_times, dtype=cp.float64)[:, None] + (
+            cp.float64(g.active_offset) + self._gpu_active_range
+        )[None, :] / cp.float64(self.fs)
+
+        if color.is_secam:
+            u, v = self._decode_secam_field_gpu(c, t_active, global_lines)
+        else:
+            u, v = self._decode_pal_ntsc_field_gpu(
+                c, full_seg, t_active, global_lines, scale, line_times
+            )
+
+        if color.is_secam:
+            edge = max(8, int(round(n * 0.022)))
+            edge = min(edge, max(2, n // 4))
+            u[:, :edge] = cp.median(
+                u[:, edge:2 * edge + 1], axis=1, keepdims=True
+            )
+            v[:, :edge] = cp.median(
+                v[:, edge:2 * edge + 1], axis=1, keepdims=True
+            )
+            u[:, -edge:] = cp.median(
+                u[:, -2 * edge - 1:-edge], axis=1, keepdims=True
+            )
+            v[:, -edge:] = cp.median(
+                v[:, -2 * edge - 1:-edge], axis=1, keepdims=True
+            )
+
+        u = cp.clip(u, -1.2, 1.2).astype(cp.float32)
+        v = cp.clip(v, -1.2, 1.2).astype(cp.float32)
+        y720 = self._resample_720_gpu(y)
+        u720 = self._resample_720_gpu(u)
+        v720 = self._resample_720_gpu(v)
+
+        r = y720 + cp.float32(1.140) * v720
+        gg = y720 - cp.float32(0.395) * u720 - cp.float32(0.581) * v720
+        b = y720 + cp.float32(2.032) * u720
+        rgb = cp.stack([r, gg, b], axis=2)
+        cp.clip(rgb, 0.0, 1.0, out=rgb)
+        rgb8 = (rgb * cp.float32(255.0) + cp.float32(0.5)).astype(cp.uint8)
+        out = cp.repeat(rgb8, 2, axis=0)
+        return cp.asnumpy(out)
+
+    def _resample_720_gpu(self, a):
+        cp = self._cp
+        if a.shape[1] == 720:
+            return a.astype(cp.float32, copy=False)
+        return (
+            a[:, self._r_x0_gpu] * (1.0 - self._r_frac_gpu)
+            + a[:, self._r_x1_gpu] * self._r_frac_gpu
+        ).astype(cp.float32)
 
     def _resample_720(self, a: np.ndarray) -> np.ndarray:
         if a.shape[1] == 720:
@@ -698,6 +912,120 @@ class VideoDecoder:
         if color.system is ColorSystem.PAL:
             s = np.where((gl & 1) == 0, 1.0, -1.0).astype(np.float32)
             v = v * s[:, None]
+        return u, v
+
+    def _decode_pal_ntsc_field_gpu(
+        self,
+        c_gpu,
+        full_seg_gpu,
+        t_active_gpu,
+        global_lines: np.ndarray,
+        norm_scale: np.ndarray,
+        line_times: np.ndarray,
+    ):
+        cp = self._cp
+        g = self.geom
+        color = self.rx_color
+        L, n = c_gpu.shape
+        b0 = g.sync_n + g.burst_start
+        b1 = b0 + self.burst_n
+        burst = cp.asnumpy(full_seg_gpu[:, b0:b1]).astype(np.float64)
+        burst = burst - np.mean(burst, axis=1, keepdims=True)
+        t_burst = (
+            line_times[:, None]
+            + (np.arange(self.burst_n, dtype=np.float64)[None, :] / self.fs)
+            + (b0 / self.fs)
+        )
+        ph_b = 2.0 * math.pi * color.fsc * t_burst
+        B = np.sum(burst * np.exp(-1j * ph_b), axis=1)
+        burst_amp = (2.0 * np.abs(B) / max(1, self.burst_n)).astype(np.float32)
+        phases = np.angle(B).astype(np.float64)
+        valid = burst_amp > 0.012
+        gl = np.rint(global_lines).astype(np.int64)
+        if color.system is ColorSystem.PAL:
+            ph_nom = np.radians(135.0 + 90.0 * (gl & 1)).astype(np.float64)
+        else:
+            ph_nom = np.full(L, math.pi, dtype=np.float64)
+        ph = np.empty(L, dtype=np.float64)
+        theta_est = 0.0
+        for i in range(L):
+            if valid[i]:
+                d = phases[i] - ph_nom[i] - theta_est
+                d = math.atan2(math.sin(d), math.cos(d))
+                theta_est += 0.25 * d
+                ph[i] = phases[i]
+            else:
+                ph[i] = ph_nom[i] + theta_est
+        gain = np.ones(L, dtype=np.float32)
+        denom = np.maximum(burst_amp[valid] * norm_scale[valid], 1e-6)
+        gain[valid] = np.clip(0.15 / denom, 0.5, 4.0)
+        chroma_gain = cp.asarray(gain / 0.45, dtype=cp.float32)[:, None]
+
+        phase = 2.0 * math.pi * color.fsc * t_active_gpu
+        demod = c_gpu * cp.exp(
+            -1j * (phase + cp.asarray(ph, dtype=cp.float64)[:, None])
+        ).astype(cp.complex64)
+        spec = cp.fft.fft(demod, axis=1)
+        spec *= self._chroma_mask_gpu[None, :]
+        demod = cp.fft.ifft(spec, axis=1)
+        a = 2.0 * demod * cp.exp(
+            1j * cp.asarray(ph_nom, dtype=cp.float64)[:, None]
+        ).astype(cp.complex64)
+        v = a.real.astype(cp.float32) * chroma_gain
+        u = (-a.imag).astype(cp.float32) * chroma_gain
+        if color.system is ColorSystem.PAL:
+            s = cp.where(
+                cp.asarray((gl & 1) == 0), 1.0, -1.0
+            ).astype(cp.float32)
+            v = v * s[:, None]
+        return u, v
+
+    def _decode_secam_field_gpu(
+        self,
+        c_gpu,
+        t_active_gpu,
+        global_lines: np.ndarray,
+    ):
+        cp = self._cp
+        color = self.rx_color
+        L, n = c_gpu.shape
+        gl = np.rint(global_lines).astype(np.int64)
+        parity = gl & 1
+        centers = cp.where(
+            cp.asarray(parity == 0),
+            cp.float64(color.secam_db),
+            cp.float64(color.secam_dr),
+        )
+        deviations = cp.where(
+            cp.asarray(parity == 0),
+            cp.float64(color.secam_dev_db),
+            cp.float64(color.secam_dev_dr),
+        )
+        mix = cp.exp(-1j * 2.0 * math.pi * centers[:, None] * t_active_gpu)
+        base = c_gpu * mix.astype(cp.complex64)
+        spec = cp.fft.fft(base, axis=1)
+        spec *= self._secam_mask_gpu[None, :]
+        base = cp.fft.ifft(spec, axis=1)
+        d = base[:, 1:] * cp.conj(base[:, :-1])
+        freq = cp.angle(d) / (2.0 * math.pi / self.fs)
+        dev = deviations[:, None]
+        m = cp.concatenate(
+            [freq[:, :1] / dev, freq / dev], axis=1
+        ).astype(cp.float32)
+        m = cp.clip(m, -1.6, 1.6)
+        u_line = (m / cp.float32(1.5)) * cp.float32(0.492)
+        v_line = (-m / cp.float32(1.9)) * cp.float32(0.877)
+        prev_u = cp.concatenate(
+            [self._secam_prev_u_gpu[None], u_line[:-1]], axis=0
+        )
+        prev_v = cp.concatenate(
+            [self._secam_prev_v_gpu[None], v_line[:-1]], axis=0
+        )
+        even = cp.asarray(parity == 0)[:, None]
+        u = cp.where(even, u_line, prev_u)
+        v = cp.where(even, prev_v, v_line)
+        self._secam_prev_u_gpu = u[-1].copy()
+        self._secam_prev_v_gpu = v[-1].copy()
         return u, v
 
     def _decode_secam_gpu(

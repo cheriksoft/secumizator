@@ -28,6 +28,18 @@ def make_video_envelope(comp: np.ndarray, negative_modulation: bool) -> np.ndarr
     return env
 
 
+def make_video_envelope_gpu(comp, negative_modulation: bool):
+    """GPU version of :func:`make_video_envelope` for an on-device composite."""
+    cp = gpu.cupy()
+    if negative_modulation:
+        env = cp.float32(0.15) + cp.float32(0.85) * (
+            cp.float32(1.0) - comp
+        )
+    else:
+        env = cp.float32(0.15) + cp.float32(0.85) * comp
+    return cp.clip(env, cp.float32(0.02), cp.float32(1.35))
+
+
 # ---------------------------------------------------------------------------
 # Vestigial-sideband filter
 # ---------------------------------------------------------------------------
@@ -66,9 +78,15 @@ class VSBFilter:
         )
         self._gpu_h = None
 
-    def apply(self, am: np.ndarray, use_gpu: bool) -> np.ndarray:
+    def apply(
+        self,
+        am: np.ndarray,
+        use_gpu: bool,
+        gpu_input: bool = False,
+        return_gpu: bool = False,
+    ) -> np.ndarray:
         n = self.n
-        if am.size != n:
+        if not gpu_input and am.size != n:
             # Pad/truncate defensively; normal callers always match.
             x = np.zeros(n, dtype=np.float32)
             m = min(n, am.size)
@@ -78,9 +96,18 @@ class VSBFilter:
             cp = gpu.cupy()
             if self._gpu_h is None:
                 self._gpu_h = cp.asarray(self.h)
-            x = cp.asarray(am, dtype=cp.float32)
+            if gpu_input and isinstance(am, cp.ndarray):
+                x = am.astype(cp.float32, copy=False)
+            else:
+                x = cp.asarray(am, dtype=cp.float32)
+            if x.size != n:
+                y = cp.zeros(n, dtype=cp.float32)
+                m = min(n, x.size)
+                y[:m] = x[:m]
+                x = y
             y = cp.fft.ifft(cp.fft.fft(x) * self._gpu_h)
-            return cp.asnumpy(y.astype(cp.complex64))
+            y = y.astype(cp.complex64)
+            return y if return_gpu else cp.asnumpy(y)
         y = np.fft.ifft(np.fft.fft(np.asarray(am, dtype=np.float32)) * self.h)
         return y.astype(np.complex64)
 
@@ -128,30 +155,41 @@ class AudioCarrier:
         self.deviation = float(std.sound_deviation_khz) * 1e3
         if self.has_audio:
             self.audio = preemphasize(audio, std.preemphasis_us * 1e-6)
+            self._audio_t = np.arange(self.audio.size, dtype=np.float64)
+            self._audio_f64 = self.audio.astype(np.float64)
         else:
             self.audio = None
+            self._audio_t = None
+            self._audio_f64 = None
         self.integral = 0.0
         self.n_generated = 0
         self.phase0 = 0.0
 
-    def generate(self, t_abs_start: float, n: int) -> np.ndarray:
+    def generate(
+        self,
+        t_abs_start: float,
+        n: int,
+        return_gpu: bool = False,
+    ):
         if not self.has_audio:
+            if return_gpu and self.use_gpu:
+                cp = gpu.cupy()
+                return cp.zeros(n, dtype=cp.complex64)
             return np.zeros(n, dtype=np.complex64)
-        t = t_abs_start + np.arange(n, dtype=np.float64) / self.fs
-        x = self.audio
-        idx = t * AUDIO_RATE
-        valid = (idx >= 0.0) & (idx < (len(x) - 1))
-        m = np.zeros(n, dtype=np.float64)
-        if np.any(valid):
-            iv = idx[valid]
-            i0 = np.floor(iv).astype(np.int64)
-            frac = iv - i0
-            # Clip in case of a fractional floating-point overshoot.
-            i0 = np.clip(i0, 0, len(x) - 2)
-            m[valid] = x[i0] * (1.0 - frac) + x[i0 + 1] * frac
-        t_rel = (self.n_generated + np.arange(n, dtype=np.float64)) / self.fs
+        # One time base is reused for the audio lookup and the carrier phase.
+        t_local = np.arange(n, dtype=np.float64) * (1.0 / self.fs)
+        idx = t_abs_start * AUDIO_RATE + t_local * AUDIO_RATE
+        # np.interp is substantially faster than two fancy-index gathers for
+        # the 700k samples of one TV frame.
+        m = np.interp(idx, self._audio_t, self._audio_f64)
+        audio_n = self._audio_t.size
+        if n and (idx[0] < 0.0 or idx[-1] >= audio_n - 1):
+            # Preserve the old "silence outside the source" behaviour.
+            m[(idx < 0.0) | (idx >= audio_n - 1)] = 0.0
+        t_rel = self.n_generated / self.fs + t_local
         cum = self.integral + np.cumsum(m, dtype=np.float64) / self.fs
-        self.integral += float(np.sum(m, dtype=np.float64) / self.fs)
+        if n:
+            self.integral = float(cum[-1])
         self.n_generated += n
         phase = (
             2.0 * math.pi * self.f_sound * t_rel
@@ -163,6 +201,12 @@ class AudioCarrier:
             ph = cp.asarray(phase, dtype=cp.float64)
             carrier = cp.exp(1j * ph).astype(cp.complex64)
             carrier *= self.amplitude
+            if return_gpu:
+                # The carrier may be produced on the audio worker thread and
+                # consumed by the main transmitter thread.  Complete the
+                # device work before handing the array over.
+                cp.cuda.Stream.null.synchronize()
+                return carrier
             return cp.asnumpy(carrier)
         return (self.amplitude * np.exp(1j * phase)).astype(np.complex64)
 
@@ -209,12 +253,22 @@ class ChannelSimulator:
                 ),
             ]
 
-    def process(self, iq: np.ndarray, frame_idx: int, t_abs_start: float) -> np.ndarray:
+    def process(
+        self,
+        iq: np.ndarray,
+        frame_idx: int,
+        t_abs_start: float,
+        gpu_input: bool = False,
+        return_gpu: bool = False,
+    ) -> np.ndarray:
         n = iq.size
         use_gpu = self.use_gpu and gpu.available()
         if use_gpu:
             cp = gpu.cupy()
-            x = cp.asarray(iq, dtype=cp.complex64)
+            if gpu_input and isinstance(iq, cp.ndarray):
+                x = iq.astype(cp.complex64, copy=False)
+            else:
+                x = cp.asarray(iq, dtype=cp.complex64)
             xp = cp
         else:
             cp = None
@@ -279,5 +333,6 @@ class ChannelSimulator:
                     y += train
 
         if use_gpu:
-            return cp.asnumpy(y.astype(cp.complex64))
+            y = y.astype(cp.complex64)
+            return y if return_gpu else cp.asnumpy(y)
         return y.astype(np.complex64)

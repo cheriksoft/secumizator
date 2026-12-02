@@ -389,7 +389,7 @@ class CompositeGenerator:
 
         comp[gp["vsync_mask"]] = SYNC_LEVEL
         cp.clip(comp, -0.05, 1.35, out=comp)
-        return cp.asnumpy(comp)
+        return comp
 
     def _yuv(self, rgb: np.ndarray):
         rgb_f = rgb.astype(np.float32) * (1.0 / 255.0)
@@ -426,6 +426,7 @@ class CompositeGenerator:
         frame_idx: int,
         overload: float = 0.0,
         rgb_second: Optional[np.ndarray] = None,
+        return_gpu: bool = False,
     ) -> np.ndarray:
         g = self.geom
         std = self.std
@@ -444,7 +445,8 @@ class CompositeGenerator:
             )
 
         if self.use_gpu:
-            return self._generate_gpu(rgb, frame_idx, overload, rgb_second)
+            out = self._generate_gpu(rgb, frame_idx, overload, rgb_second)
+            return out if return_gpu else self._cp.asnumpy(out)
 
         # Field 1 may come from source frame t, field 2 from source frame
         # t + field_time.  This preserves 50p/60p motion instead of forming

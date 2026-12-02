@@ -36,6 +36,7 @@ from .rf import (
     ChannelSimulator,
     VSBFilter,
     make_video_envelope,
+    make_video_envelope_gpu,
 )
 from .settings import RenderSettings
 from .standards import tx_sample_rate
@@ -309,6 +310,21 @@ def _quantize_iq(iq: np.ndarray, scale: float, bits: int) -> np.ndarray:
     ).astype(np.complex64) * np.float32(1.0 / scale)
 
 
+def _quantize_iq_gpu(iq, scale: float, bits: int):
+    """GPU version of :func:`_quantize_iq`; keeps the IQ on device."""
+    cp = gpu.cupy()
+    if bits == 16:
+        lo, hi, dtype = cp.float32(-32768.0), cp.float32(32767.0), cp.int16
+    else:
+        lo, hi, dtype = cp.float32(-128.0), cp.float32(127.0), cp.int8
+    scale_gpu = cp.float32(scale)
+    i = cp.clip(iq.real * scale_gpu, lo, hi).astype(dtype)
+    q = cp.clip(iq.imag * scale_gpu, lo, hi).astype(dtype)
+    return (
+        i.astype(cp.float32) + 1j * q.astype(cp.float32)
+    ).astype(cp.complex64) * cp.float32(1.0 / scale)
+
+
 def _read_iq_chunk(fh, count: int, dtype, scale: float) -> np.ndarray:
     data = np.fromfile(fh, dtype=dtype, count=count * 2)
     if data.size < 2:
@@ -476,10 +492,17 @@ def _transmit(
     )
     source_iter = iter(reader)
     last_pair = None
-    tx_top = 20 if sink is not None else 45
     audio_executor = (
         ThreadPoolExecutor(max_workers=1) if audio_carrier.has_audio else None
     )
+    tx_gpu = bool(
+        settings.use_cuda
+        and gpu.available()
+        and comp_gen.use_gpu
+        and channel.use_gpu
+    )
+    tx_cp = gpu.cupy() if tx_gpu else None
+    audio_on_gpu = bool(audio_carrier.use_gpu and tx_gpu)
 
     def emit_frame(fh, frame_idx: int, rgb1: np.ndarray, rgb2: np.ndarray) -> None:
         nonlocal frames_written
@@ -489,26 +512,66 @@ def _transmit(
             # The FM sound carrier is independent of the vision chain; build
             # it while the CPU/GPU are busy with composite + VSB.
             audio_future = audio_executor.submit(
-                audio_carrier.generate, t0, frame_samples
+                audio_carrier.generate,
+                t0,
+                frame_samples,
+                audio_on_gpu,
             )
-        comp = comp_gen.generate(
-            rgb1, frame_idx, settings.overload, rgb_second=rgb2
-        )
-        env = make_video_envelope(comp, tx_std.negative_modulation)
-        iq_video = vsb.apply(env, use_gpu=settings.use_cuda and gpu.available())
+        if tx_gpu:
+            comp = comp_gen.generate(
+                rgb1,
+                frame_idx,
+                settings.overload,
+                rgb_second=rgb2,
+                return_gpu=True,
+            )
+            env = make_video_envelope_gpu(comp, tx_std.negative_modulation)
+            iq_video = vsb.apply(
+                env,
+                use_gpu=True,
+                gpu_input=True,
+                return_gpu=True,
+            )
+        else:
+            comp = comp_gen.generate(
+                rgb1, frame_idx, settings.overload, rgb_second=rgb2
+            )
+            env = make_video_envelope(comp, tx_std.negative_modulation)
+            iq_video = vsb.apply(
+                env, use_gpu=settings.use_cuda and gpu.available()
+            )
         if audio_future is not None:
             iq_audio = audio_future.result()
+            if tx_gpu and not isinstance(iq_audio, tx_cp.ndarray):
+                iq_audio = tx_cp.asarray(iq_audio)
         else:
-            iq_audio = np.zeros(frame_samples, dtype=np.complex64)
-        iq = iq_video + iq_audio
-        iq = channel.process(iq, frame_idx, t0)
+            iq_audio = (
+                tx_cp.zeros(frame_samples, dtype=tx_cp.complex64)
+                if tx_gpu
+                else np.zeros(frame_samples, dtype=np.complex64)
+            )
+        if tx_gpu:
+            iq = iq_video + iq_audio
+            iq = channel.process(
+                iq, frame_idx, t0, gpu_input=True, return_gpu=True
+            )
+            iq_out = tx_cp.asnumpy(
+                _quantize_iq_gpu(iq, scale, settings.iq_bits)
+            )
+        else:
+            iq = iq_video + iq_audio
+            iq = channel.process(iq, frame_idx, t0)
+            iq_out = _quantize_iq(iq, scale, settings.iq_bits)
         if sink is not None:
-            sink(_quantize_iq(iq, scale, settings.iq_bits))
+            sink(iq_out)
         else:
-            _write_iq_chunk(fh, iq, scale, settings.iq_bits)
+            _write_iq_chunk(fh, iq_out, scale, settings.iq_bits)
         frames_written += 1
-        pct = 2 + int((tx_top - 2) * frames_written / n_est)
-        progress(min(tx_top, pct), f"Передача: кадр {frames_written}/{n_est}")
+        if sink is None:
+            # In streaming mode the receiver owns the progress bar; a second
+            # writer would make it jump backwards between TX and RX messages.
+            pct = 2 + int(43 * frames_written / n_est)
+            progress(min(45, pct), f"Передача: кадр {frames_written}/{n_est}")
 
     fh = (
         open(iq_path, "wb", buffering=1024 * 1024)
@@ -627,7 +690,9 @@ def _receive(
 
     video_path = temp_dir / "video.mp4"
     chunk_samples = max(4096, int(fs * 0.20))
-    rx_base = 20 if source is not None else 45
+    # Streaming reception is the only progress writer, so the scale starts
+    # right after "Подготовка" instead of waiting for a separate TX pass.
+    rx_base = 2 if source is not None else 45
     processed = 0
     written_frames = 0
     iq_path = temp_dir / "iq.i16" if bits == 16 else temp_dir / "iq.i8"
@@ -657,7 +722,9 @@ def _receive(
                 if cancel.is_set():
                     raise OperationCancelled()
                 start = processed
-                comp_full, comp_luma, iq_shift = front.process_chunk(iq, start)
+                comp_full, comp_luma, iq_shift = front.process_chunk(
+                    iq, start, gpu_output=video.use_gpu_fields
+                )
                 if audio_executor is not None:
                     audio_futures.append(
                         audio_executor.submit(process_audio, iq_shift, start)
