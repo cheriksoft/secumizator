@@ -1,32 +1,33 @@
-# FFmpeg binaries
+# Бинарники FFmpeg
 
-The FFmpeg executables are **not tracked in git**. The application searches
-this folder first, then the system `PATH`.
+Исполняемые файлы FFmpeg **не хранятся в git**. Приложение сначала ищет их
+в этой папке, а затем в системном `PATH`.
 
 ## Windows
 
-Put these two files here:
+Положите сюда два файла:
 
 - `ffmpeg.exe`
 - `ffprobe.exe`
 
-A fresh Windows build can be downloaded from:
+Свежую сборку для Windows можно скачать здесь:
 
 - https://www.gyan.dev/ffmpeg/builds/
 - https://github.com/BtbN/FFmpeg-Builds/releases
 
 ## Linux / macOS
 
-Put native `ffmpeg` and `ffprobe` binaries here and make them executable:
+Положите в эту папку нативные бинарники `ffmpeg` и `ffprobe` и сделайте их
+исполняемыми:
 
 ```bash
 chmod +x ffmpeg/ffmpeg ffmpeg/ffprobe
 ```
 
-Alternatively install FFmpeg system-wide, for example:
+Либо установите FFmpeg системно, например:
 
 ```bash
 sudo apt install ffmpeg
 ```
 
-Windows `.exe` files in this folder are ignored on Linux.
+Windows-файлы `.exe` в этой папке под Linux игнорируются.
