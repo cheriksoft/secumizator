@@ -5,7 +5,7 @@ import math
 from typing import List, Optional, Tuple
 
 import numpy as np
-from scipy import signal
+from scipy import fft as sp_fft, signal
 
 from .composite import BLANK_LEVEL, FrameGeometry, make_geometry
 from .settings import RenderSettings
@@ -167,6 +167,13 @@ class VideoDecoder:
         self.seg_len = self.geom.active_offset + self.geom.active_n
         self.burst_n = self.geom.burst_n
         self.vhs = VHSProfile.from_settings(settings)
+        # Precomputed 720-pixel resampling of the native active line.
+        n = self.geom.active_n
+        x = np.linspace(0.0, n - 1.0, 720, dtype=np.float64)
+        x0 = np.clip(np.floor(x).astype(np.int64), 0, n - 1)
+        self._r_x0 = x0
+        self._r_x1 = np.clip(x0 + 1, 0, n - 1)
+        self._r_frac = (x - x0).astype(np.float32)
 
         self.buf_full: Optional[np.ndarray] = None
         self.buf_luma: Optional[np.ndarray] = None
@@ -348,9 +355,9 @@ class VideoDecoder:
 
         u = np.clip(u, -1.2, 1.2).astype(np.float32)
         v = np.clip(v, -1.2, 1.2).astype(np.float32)
-        y720 = _resample_rows(y, 720)
-        u720 = _resample_rows(u, 720)
-        v720 = _resample_rows(v, 720)
+        y720 = self._resample_720(y)
+        u720 = self._resample_720(u)
+        v720 = self._resample_720(v)
 
         if self.vhs is not None:
             sat = float(self.vhs.saturation)
@@ -374,6 +381,14 @@ class VideoDecoder:
         if self.vhs is not None:
             rgb8 = self._vhs_field_artifacts(rgb8, rng)
         return np.repeat(rgb8, 2, axis=0)
+
+    def _resample_720(self, a: np.ndarray) -> np.ndarray:
+        if a.shape[1] == 720:
+            return a.astype(np.float32, copy=False)
+        return (
+            a[:, self._r_x0] * (1.0 - self._r_frac)
+            + a[:, self._r_x1] * self._r_frac
+        ).astype(np.float32)
 
     def _vhs_field_artifacts(self, rgb8: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         """Tape dropouts and the noisy head-switching band at the bottom."""
@@ -509,9 +524,9 @@ class VideoDecoder:
 
         phase = 2.0 * math.pi * color.fsc * t_active
         demod = c.astype(np.complex64) * np.exp(-1j * (phase + ph[:, None])).astype(np.complex64)
-        spec = np.fft.fft(demod, axis=1)
+        spec = sp_fft.fft(demod, axis=1, workers=-1)
         spec *= self.chroma_mask[None, :]
-        demod = np.fft.ifft(spec, axis=1)
+        demod = sp_fft.ifft(spec, axis=1, workers=-1)
         a = 2.0 * demod * np.exp(1j * ph_nom[:, None])
         # The transmitter used a chroma coefficient of 0.45.  Undo it after
         # ACC so the returned U/V are standard BT.601 colour differences.
@@ -540,9 +555,9 @@ class VideoDecoder:
         ).astype(np.float64)
         mix = np.exp(-1j * 2.0 * math.pi * centers[:, None] * t_active)
         base = c.astype(np.complex64) * mix.astype(np.complex64)
-        spec = np.fft.fft(base, axis=1)
+        spec = sp_fft.fft(base, axis=1, workers=-1)
         spec *= self.secam_mask[None, :]
-        base = np.fft.ifft(spec, axis=1)
+        base = sp_fft.ifft(spec, axis=1, workers=-1)
         d = base[:, 1:] * np.conj(base[:, :-1])
         freq = np.angle(d) / (2.0 * math.pi / self.fs)
         m = np.empty((L, n), dtype=np.float32)
@@ -555,21 +570,25 @@ class VideoDecoder:
         u_line = (m / 1.5) * 0.492
         v_line = (-m / 1.9) * 0.877
 
-        u = np.empty_like(m)
-        v = np.empty_like(m)
-        prev_u = self.secam_prev_u
-        prev_v = self.secam_prev_v
-        for i in range(L):
-            if parity[i] == 0:
-                u[i] = u_line[i]
-                v[i] = prev_v
-                prev_u = u[i].copy()
-            else:
-                v[i] = v_line[i]
-                u[i] = prev_u
-                prev_v = v[i].copy()
-        self.secam_prev_u = prev_u
-        self.secam_prev_v = prev_v
+        # One-line SECAM delay, vectorised:
+        # even (Db) line -> current U, previous line's V;
+        # odd (Dr) line  -> current V, previous line's U.
+        prev_u = np.empty_like(u_line)
+        prev_v = np.empty_like(v_line)
+        prev_u[0] = self.secam_prev_u
+        prev_v[0] = self.secam_prev_v
+        prev_u[1:] = u_line[:-1]
+        prev_v[1:] = v_line[:-1]
+        even = parity == 0
+        odd = ~even
+        u = np.empty_like(u_line)
+        v = np.empty_like(v_line)
+        u[even] = u_line[even]
+        v[even] = prev_v[even]
+        u[odd] = prev_u[odd]
+        v[odd] = v_line[odd]
+        self.secam_prev_u = u[-1].copy()
+        self.secam_prev_v = v[-1].copy()
         return u, v
 
 

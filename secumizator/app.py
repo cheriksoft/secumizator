@@ -448,8 +448,8 @@ class MainWindow(QMainWindow):
         tx.addWidget(self.tx_color_combo, 1, 1)
         tx.addWidget(QLabel("Интерполяция FPS"), 2, 0)
         self.fps_interp_combo = QComboBox()
-        self.fps_interp_combo.addItem("Motion-compensated (mci) · плавно", "mci")
         self.fps_interp_combo.addItem("Плавная (blend) · быстро", "blend")
+        self.fps_interp_combo.addItem("Motion-compensated (mci) · медленно", "mci")
         self.fps_interp_combo.addItem("Выкл · повторы/пропуски", "off")
         self.fps_interp_combo.setCurrentIndex(0)
         tx.addWidget(self.fps_interp_combo, 2, 1)
@@ -1045,7 +1045,7 @@ class MainWindow(QMainWindow):
             overload=self.s_overload.value(),
             vhs_mode=self.vhs_mode_combo.currentData() or "off",
             vhs_noise=self.s_vhs_noise.value(),
-            frame_interp=self.fps_interp_combo.currentData() or "mci",
+            frame_interp=self.fps_interp_combo.currentData() or "blend",
             iq_bits=int(self.iq_combo.currentData() or 16),
             use_cuda=bool(self.cuda_check.isChecked() and gpu.available()),
             distort_audio=bool(self.audio_check.isChecked()),
@@ -1305,7 +1305,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vhs", choices=("off", "sp", "lp", "ep", "svhs"), default="off",
                    help="имитация VHS: off/sp/lp/ep/svhs")
     p.add_argument("--vhs-noise", type=float, default=25.0, help="износ/шум VHS, 0..100")
-    p.add_argument("--fps-interp", choices=("mci", "blend", "off"), default="mci",
+    p.add_argument("--fps-interp", choices=("blend", "mci", "off"), default="blend",
                    help="интерполяция при несовпадении FPS")
     p.add_argument("--iq-bits", type=int, choices=(8, 16), default=16)
     p.add_argument("--no-cuda", action="store_true", help="не использовать CUDA")

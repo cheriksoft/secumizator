@@ -245,14 +245,21 @@ def tx_sample_rate(standard: BroadcastStandard, color: ColorParams) -> int:
     """Return the RF/IF sample rate used for composite generation.
 
     The carrier is centred at 0 Hz.  Four samples per colour subcarrier keep
-    the quadrature demodulator comfortable.  The rate is rounded to an even
-    integer so that it can be halved exactly for a compact IQ file if needed.
+    the quadrature demodulator comfortable.  The rate is rounded to an exact
+    multiple of the field rate so that frame/field sample counts are integers.
+    This is important for long videos: otherwise the 0.04/0.5-sample rounding
+    residual accumulates and the receiver sampling window drifts into the
+    right-hand blanking interval after tens of seconds.
     """
     base = 4.0 * color.fsc
     # Ensure enough bandwidth for the vision sideband and the sound carrier.
     min_rate = 2.0 * (max(standard.video_bw_mhz, standard.sound_offset_mhz) * 1e6 + 0.8e6)
     rate = max(base, min_rate)
-    return int(round(rate / 2.0) * 2)
+    if standard.lines == 625:
+        step = 50  # 625/50 field rate
+    else:
+        step = 60000  # 59.94 field rate = 60000/1001
+    return int(round(rate / float(step)) * step)
 
 
 def describe_standard(standard: BroadcastStandard, color: ColorParams) -> str:

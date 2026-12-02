@@ -60,6 +60,32 @@ class MediaInfo:
         return format_rate(self.fps)
 
 
+_NVENC_CACHE: Optional[bool] = None
+
+
+def nvenc_available() -> bool:
+    """Probe whether this FFmpeg build/GPU can actually run h264_nvenc."""
+    global _NVENC_CACHE
+    if _NVENC_CACHE is not None:
+        return _NVENC_CACHE
+    if not FFMPEG:
+        _NVENC_CACHE = False
+        return False
+    cmd = [
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=64x64:r=25:d=0.1",
+        "-an", "-c:v", "h264_nvenc", "-f", "null", "-",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15
+        )
+        _NVENC_CACHE = proc.returncode == 0
+    except Exception:
+        _NVENC_CACHE = False
+    return bool(_NVENC_CACHE)
+
+
 def format_rate(rate: float) -> str:
     """Return a compact FFmpeg-friendly frame rate string."""
     # Exact NTSC values get the classic rational form.
@@ -208,7 +234,9 @@ class VideoFrameReader:
         self.frame_interp = frame_interp
         self._err = _stderr_file()
 
-        mismatch = abs(self.source_fps - self.target_fps) > 1e-3
+        # Treat 29.97/30 and 59.94/60 as the same cadence: a 0.03/0.06 fps
+        # difference is not worth running the very expensive motion filter.
+        mismatch = abs(self.source_fps - self.target_fps) > 0.1
         self.blend = frame_interp == "blend" and mismatch
         self.mci = frame_interp == "mci" and mismatch
 
@@ -411,15 +439,41 @@ def extract_audio_raw(path: str, out_path: str, sample_rate: int = 48000) -> boo
 class RawVideoEncoder:
     """Encode RGB24 frames from stdin into a compressed temporary MP4."""
 
-    def __init__(self, out_path: str, width: int, height: int, fps: float, crf: int = 18):
+    def __init__(
+        self,
+        out_path: str,
+        width: int,
+        height: int,
+        fps: float,
+        crf: int = 18,
+        use_nvenc: bool = False,
+    ):
         if not FFMPEG:
             raise RuntimeError("ffmpeg не найден.")
         self.out_path = str(out_path)
         self.width = int(width)
         self.height = int(height)
+        self.use_nvenc = bool(use_nvenc)
         self._err = _stderr_file()
         fps_arg = format_rate(fps)
         sar = "16/15" if self.height == 576 else "8/9"
+        if self.use_nvenc:
+            video_codec = [
+                "-c:v", "h264_nvenc",
+                "-preset", "p4",
+                "-tune", "hq",
+                "-rc", "vbr",
+                "-cq", str(int(crf)),
+                "-b:v", "0",
+                "-pix_fmt", "yuv420p",
+            ]
+        else:
+            video_codec = [
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", str(int(crf)),
+                "-pix_fmt", "yuv420p",
+            ]
         cmd = [
             FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-nostdin",
             "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -428,10 +482,7 @@ class RawVideoEncoder:
             "-i", "pipe:0",
             "-vf", f"setsar={sar}",
             "-an",
-            "-c:v", "libx264",
-            "-preset", "medium",
-            "-crf", str(int(crf)),
-            "-pix_fmt", "yuv420p",
+        ] + video_codec + [
             "-movflags", "+faststart",
             self.out_path,
         ]

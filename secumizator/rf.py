@@ -117,9 +117,11 @@ class AudioCarrier:
         audio: Optional[np.ndarray],
         has_audio: bool = True,
         amplitude: float = 0.085,
+        use_gpu: bool = False,
     ):
         self.std = std
         self.fs = int(fs)
+        self.use_gpu = bool(use_gpu and gpu.available())
         self.has_audio = bool(has_audio and audio is not None and len(audio) > 0)
         self.amplitude = amplitude if self.has_audio else 0.0
         self.f_sound = float(std.sound_offset_mhz) * 1e6
@@ -156,6 +158,12 @@ class AudioCarrier:
             + 2.0 * math.pi * self.deviation * cum
             + self.phase0
         )
+        if self.use_gpu:
+            cp = gpu.cupy()
+            ph = cp.asarray(phase, dtype=cp.float64)
+            carrier = cp.exp(1j * ph).astype(cp.complex64)
+            carrier *= self.amplitude
+            return cp.asnumpy(carrier)
         return (self.amplitude * np.exp(1j * phase)).astype(np.complex64)
 
 

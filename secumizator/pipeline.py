@@ -1,6 +1,7 @@
 """End-to-end transmit / receive simulation and preview."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import atexit
 import contextlib
@@ -24,6 +25,7 @@ from .ffmpeg_io import (
     RawVideoEncoder,
     VideoFrameReader,
     mux_final,
+    nvenc_available,
     probe,
     read_audio,
 )
@@ -334,6 +336,17 @@ def _source_frame_for_time(
     return frames[idx]
 
 
+def _source_field_mode(settings: RenderSettings, tx_std) -> bool:
+    """Read two source images per TX frame only for high-fps sources.
+
+    25p/29.97p sources are normally transmitted as 2:2 fields (one image per
+    frame); only 50p/60p sources need one image per field.  This avoids the
+    expensive motion interpolator for ordinary film/video while preserving
+    50p/60p temporal states.
+    """
+    return settings.source_fps > (tx_std.fps + 1.0)
+
+
 # ---------------------------------------------------------------------------
 # Transmit pass
 # ---------------------------------------------------------------------------
@@ -367,38 +380,56 @@ def _transmit(
     comp_gen = CompositeGenerator(tx_std, tx_color, fs)
     vsb = VSBFilter(tx_std, fs, comp_gen.geom.frame_samples)
     audio_carrier = AudioCarrier(
-        tx_std, fs, audio, has_audio=bool(settings.has_audio and audio is not None)
+        tx_std,
+        fs,
+        audio,
+        has_audio=bool(settings.has_audio and audio is not None),
+        use_gpu=settings.use_cuda and gpu.available(),
     )
     channel = ChannelSimulator(settings, fs, use_gpu=settings.use_cuda and gpu.available())
     scale = _iq_scale(settings.iq_bits)
 
     frames_written = 0
     frame_samples = comp_gen.geom.frame_samples
-    # Read source images at the *field* rate.  Each transmitted frame takes
-    # one image for field 1 and the next image for field 2.  This keeps 50p/
-    # 60p temporal states instead of collapsing them to 25/29.97 fps first.
-    source_fields_est = n_est * 2
+    field_mode = _source_field_mode(settings, tx_std)
+    # 25p/29.97p sources use 2:2 fields (one image per TX frame, duplicated
+    # into both fields).  50p/60p sources use one source image per field.
+    source_rate = tx_std.field_rate if field_mode else tx_std.fps
+    source_fields_est = n_est * 2 if field_mode else n_est
     reader = VideoFrameReader(
         settings.input_path,
         width,
         height,
-        tx_std.field_rate,
+        source_rate,
         max_frames=source_fields_est,
         source_fps=settings.source_fps,
         frame_interp=settings.frame_interp,
     )
     source_iter = iter(reader)
     last_pair = None
+    audio_executor = (
+        ThreadPoolExecutor(max_workers=1) if audio_carrier.has_audio else None
+    )
 
     def emit_frame(fh, frame_idx: int, rgb1: np.ndarray, rgb2: np.ndarray) -> None:
         nonlocal frames_written
         t0 = frame_idx * tx_std.frame_time
+        audio_future = None
+        if audio_executor is not None:
+            # The FM sound carrier is independent of the vision chain; build
+            # it while the CPU/GPU are busy with composite + VSB.
+            audio_future = audio_executor.submit(
+                audio_carrier.generate, t0, frame_samples
+            )
         comp = comp_gen.generate(
             rgb1, frame_idx, settings.overload, rgb_second=rgb2
         )
         env = make_video_envelope(comp, tx_std.negative_modulation)
         iq_video = vsb.apply(env, use_gpu=settings.use_cuda and gpu.available())
-        iq_audio = audio_carrier.generate(t0, frame_samples)
+        if audio_future is not None:
+            iq_audio = audio_future.result()
+        else:
+            iq_audio = np.zeros(frame_samples, dtype=np.complex64)
         iq = iq_video + iq_audio
         iq = channel.process(iq, frame_idx, t0)
         _write_iq_chunk(fh, iq, scale, settings.iq_bits)
@@ -415,9 +446,12 @@ def _transmit(
                     rgb1 = next(source_iter)
                 except StopIteration:
                     break
-                try:
-                    rgb2 = next(source_iter)
-                except StopIteration:
+                if field_mode:
+                    try:
+                        rgb2 = next(source_iter)
+                    except StopIteration:
+                        rgb2 = rgb1
+                else:
                     rgb2 = rgb1
                 last_pair = (rgb1, rgb2)
                 emit_frame(fh, frame_idx, rgb1, rgb2)
@@ -428,6 +462,8 @@ def _transmit(
                     raise OperationCancelled()
                 emit_frame(fh, frames_written, last_pair[0], last_pair[1])
     finally:
+        if audio_executor is not None:
+            audio_executor.shutdown(wait=True)
         reader.close()
 
     if frames_written == 0:
@@ -502,15 +538,33 @@ def _receive(
     else:
         log("Звуковая дорожка отсутствует.")
 
+    audio_executor = ThreadPoolExecutor(max_workers=1) if audio_dec is not None else None
+    audio_futures = []
+
+    def process_audio(iq_shift, start_sample: int) -> None:
+        audio = audio_dec.process(iq_shift, start_sample)
+        if vhs_audio is not None and audio.size:
+            audio = vhs_audio.process(audio)
+        if audio.size and audio_fh is not None:
+            audio_fh.write(audio.astype("<f4").tobytes())
+
     video_path = temp_dir / "video.mp4"
     chunk_samples = max(4096, int(fs * 0.20))
     processed = 0
     written_frames = 0
     iq_path = temp_dir / "iq.i16" if bits == 16 else temp_dir / "iq.i8"
+    use_nvenc = nvenc_available()
+    log(f"Кодек промежуточного видео: {'NVENC' if use_nvenc else 'libx264'}")
 
     try:
         with open(iq_path, "rb", buffering=1024 * 1024) as iq_fh:
-            with RawVideoEncoder(video_path, out_w, out_h, settings.output_fps) as encoder:
+            with RawVideoEncoder(
+                video_path,
+                out_w,
+                out_h,
+                settings.output_fps,
+                use_nvenc=use_nvenc,
+            ) as encoder:
                 while processed < total_expected:
                     if cancel.is_set():
                         raise OperationCancelled()
@@ -519,18 +573,18 @@ def _receive(
                         break
                     start = processed
                     comp_full, comp_luma, iq_shift = front.process_chunk(iq, start)
+                    if audio_executor is not None:
+                        audio_futures.append(
+                            audio_executor.submit(process_audio, iq_shift, start)
+                        )
                     if vhs_video is not None:
                         comp_full, comp_luma = vhs_video.process(comp_full, comp_luma)
                     fields = video.feed(comp_full, comp_luma, start)
                     for _field_idx, frame in fields:
                         encoder.write(frame)
                         written_frames += 1
-                    if audio_dec is not None and audio_fh is not None:
-                        audio = audio_dec.process(iq_shift, start)
-                        if vhs_audio is not None and audio.size:
-                            audio = vhs_audio.process(audio)
-                        if audio.size:
-                            audio_fh.write(audio.astype("<f4").tobytes())
+                    while len(audio_futures) > 1:
+                        audio_futures.pop(0).result()
                     processed += iq.size
                     pct = 45 + int(50 * processed / max(1, total_expected))
                     progress(min(95, pct), f"Приём: {processed/fs:.2f} / {total_expected/fs:.2f} с")
@@ -539,6 +593,10 @@ def _receive(
                     encoder.write(frame)
                     written_frames += 1
     finally:
+        if audio_executor is not None:
+            for future in audio_futures:
+                future.result()
+            audio_executor.shutdown(wait=True)
         if audio_fh is not None:
             audio_fh.close()
 
@@ -668,13 +726,16 @@ def preview_frame(
     comp_gen = CompositeGenerator(tx_std, tx_color, fs)
     vsb = VSBFilter(tx_std, fs, comp_gen.geom.frame_samples)
     channel = ChannelSimulator(settings, fs, use_gpu=settings.use_cuda and gpu.available())
+    field_mode = _source_field_mode(settings, tx_std)
+    source_rate = tx_std.field_rate if field_mode else tx_std.fps
+    source_count = n_tx_frames * 2 if field_mode else n_tx_frames
     reader = VideoFrameReader(
         settings.input_path,
         width,
         height,
-        tx_std.field_rate,
+        source_rate,
         start_time=t0,
-        max_frames=n_tx_frames * 2,
+        max_frames=source_count,
         source_fps=settings.source_fps,
         frame_interp=settings.frame_interp,
     )
@@ -687,9 +748,12 @@ def preview_frame(
                 rgb1 = next(source_iter)
             except StopIteration:
                 break
-            try:
-                rgb2 = next(source_iter)
-            except StopIteration:
+            if field_mode:
+                try:
+                    rgb2 = next(source_iter)
+                except StopIteration:
+                    rgb2 = rgb1
+            else:
                 rgb2 = rgb1
             source_frames.append(rgb1.copy())
             source_frames.append(rgb2.copy())

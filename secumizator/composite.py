@@ -110,8 +110,9 @@ def make_geometry(std: BroadcastStandard, fs: int) -> FrameGeometry:
     )
 
 
-def _interp720(arr: np.ndarray, geom: FrameGeometry) -> np.ndarray:
-    return arr[geom.x0] * (1.0 - geom.xfrac) + arr[geom.x1] * geom.xfrac
+def _interp2d(arr: np.ndarray, src_lines: np.ndarray, geom: FrameGeometry) -> np.ndarray:
+    rows = arr[src_lines]
+    return rows[:, geom.x0] * (1.0 - geom.xfrac) + rows[:, geom.x1] * geom.xfrac
 
 
 class CompositeGenerator:
@@ -141,7 +142,7 @@ class CompositeGenerator:
         g = self.geom
         for field, start, src in ((0, g.f1_start, g.f1_src), (1, g.f2_start, g.f2_src)):
             for l, src_line in enumerate(src):
-                self._active_indices.append((field, start + l, int(src_line)))
+                self._active_indices.append((field, start + l, l))
 
         # SECAM needs a small gate at line edges to avoid clicks.
         edge = max(4, int(round(1.0e-6 * fs)))
@@ -210,8 +211,20 @@ class CompositeGenerator:
         # both fields from the same 25p image.
         first = self._apply_overload(self._yuv(rgb), overload)
         second = first if rgb_second is rgb else self._apply_overload(self._yuv(rgb_second), overload)
-        y1, by1, ry1, u1, v1 = first
-        y2, by2, ry2, u2, v2 = second
+
+        def prepare(yuv, src_lines):
+            y, by, ry, u, v = yuv
+            return (
+                _interp2d(y, src_lines, g),
+                _interp2d(by, src_lines, g),
+                _interp2d(ry, src_lines, g),
+                _interp2d(u, src_lines, g),
+                _interp2d(v, src_lines, g),
+            )
+
+        # Interpolate all active lines of both fields in one vector operation.
+        y1, by1, ry1, u1, v1 = prepare(first, g.f1_src)
+        y2, by2, ry2, u2, v2 = prepare(second, g.f2_src)
 
         comp = np.full(g.frame_samples, BLANK_LEVEL, dtype=np.float32)
         t_frame = frame_idx * std.frame_time
@@ -229,7 +242,7 @@ class CompositeGenerator:
                 comp[s:e] = SYNC_LEVEL
 
         # Active lines and colour modulation.
-        for field, frame_line, src_line in self._active_indices:
+        for field, frame_line, field_line in self._active_indices:
             s = int(g.line_starts[frame_line])
             a0 = s + g.active_offset
             a1 = a0 + g.active_n
@@ -239,11 +252,11 @@ class CompositeGenerator:
                 ysrc, bysrc, rysrc, usrc, vsrc = y1, by1, ry1, u1, v1
             else:
                 ysrc, bysrc, rysrc, usrc, vsrc = y2, by2, ry2, u2, v2
-            yl = _interp720(ysrc[src_line], g)
-            ul = _interp720(usrc[src_line], g)
-            vl = _interp720(vsrc[src_line], g)
-            by_l = _interp720(bysrc[src_line], g)
-            ry_l = _interp720(rysrc[src_line], g)
+            yl = ysrc[field_line]
+            ul = usrc[field_line]
+            vl = vsrc[field_line]
+            by_l = bysrc[field_line]
+            ry_l = rysrc[field_line]
 
             global_line = base_line + frame_line
             t_abs = t_frame + (a0 + np.arange(g.active_n, dtype=np.float64)) / fs

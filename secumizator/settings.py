@@ -43,7 +43,9 @@ class RenderSettings:
     vhs_noise: float = 25.0        # tape wear / noise, 0..100
 
     # Frame-rate conversion when source fps != transmitter fps.
-    frame_interp: str = "mci"      # mci / blend / off
+    # Blend is the fast, robust temporal interpolation used by default; mci
+    # is available for difficult standards conversions but is much slower.
+    frame_interp: str = "blend"    # blend / mci / off
 
     # Processing
     iq_bits: int = 16
