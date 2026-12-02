@@ -1,0 +1,260 @@
+"""RF/IF building blocks: VSB filtering, FM sound carrier and the channel."""
+from __future__ import annotations
+
+import math
+from typing import List, Optional, Tuple
+
+import numpy as np
+
+from . import gpu
+from .settings import RenderSettings
+from .standards import BroadcastStandard, ColorParams
+
+AUDIO_RATE = 96000
+
+
+# ---------------------------------------------------------------------------
+# Vestigial-sideband filter
+# ---------------------------------------------------------------------------
+def make_vsb_response(n: int, fs: int, video_bw: float, vestige: float) -> np.ndarray:
+    """Frequency response of the vision VSB filter, carrier at DC.
+
+    Positive frequencies are the upper sideband (fully kept up to the vision
+    bandwidth).  Negative frequencies are the vestigial sideband (a raised
+    cosine from the carrier down to ``-vestige``).
+    """
+    f = np.fft.fftfreq(int(n), d=1.0 / float(fs))
+    a = np.abs(f)
+    rollout = 0.55e6
+    pos = np.zeros_like(a)
+    m = a <= video_bw
+    pos[m] = 1.0
+    m2 = (a > video_bw) & (a < video_bw + rollout)
+    pos[m2] = 0.5 * (1.0 + np.cos(math.pi * (a[m2] - video_bw) / rollout))
+    neg = np.zeros_like(a)
+    m3 = a <= vestige
+    neg[m3] = 0.5 * (1.0 + np.cos(math.pi * a[m3] / max(vestige, 1.0)))
+    h = np.where(f >= 0.0, pos, neg).astype(np.float32)
+    # The RF spectrum is scaled by two when converted to its analytic (IQ)
+    # representation.  The receiver's AGC removes the resulting DC level.
+    h *= 2.0
+    h[0] = 1.0
+    return h
+
+
+class VSBFilter:
+    def __init__(self, std: BroadcastStandard, fs: int, n: int):
+        self.n = int(n)
+        self.fs = int(fs)
+        self.h = make_vsb_response(
+            self.n, self.fs, std.video_bw_mhz * 1e6, std.vestige_mhz * 1e6
+        )
+        self._gpu_h = None
+
+    def apply(self, am: np.ndarray, use_gpu: bool) -> np.ndarray:
+        n = self.n
+        if am.size != n:
+            # Pad/truncate defensively; normal callers always match.
+            x = np.zeros(n, dtype=np.float32)
+            m = min(n, am.size)
+            x[:m] = am[:m]
+            am = x
+        if use_gpu and gpu.available():
+            cp = gpu.cupy()
+            if self._gpu_h is None:
+                self._gpu_h = cp.asarray(self.h)
+            x = cp.asarray(am, dtype=cp.float32)
+            y = cp.fft.ifft(cp.fft.fft(x) * self._gpu_h)
+            return cp.asnumpy(y.astype(cp.complex64))
+        y = np.fft.ifft(np.fft.fft(np.asarray(am, dtype=np.float32)) * self.h)
+        return y.astype(np.complex64)
+
+
+# ---------------------------------------------------------------------------
+# FM sound carrier
+# ---------------------------------------------------------------------------
+def preemphasize(audio: np.ndarray, rc_seconds: float, rate: int = AUDIO_RATE) -> np.ndarray:
+    """Apply the transmitter's first-order pre-emphasis."""
+    x = np.asarray(audio, dtype=np.float64)
+    if x.size < 2:
+        return x.astype(np.float32)
+    dt = 1.0 / float(rate)
+    alpha = dt / (rc_seconds + dt)
+    y = np.empty_like(x)
+    y[0] = x[0] / alpha
+    y[1:] = (x[1:] - (1.0 - alpha) * x[:-1]) / alpha
+    # Limit peaks before FM.  Broadcast audio chains always have a limiter.
+    peak = float(np.percentile(np.abs(y), 99.9)) if y.size else 1.0
+    peak = max(peak, 0.05)
+    y *= min(4.0, 0.95 / peak)
+    y = np.tanh(y * 1.05)
+    y = np.clip(y, -1.0, 1.0)
+    return y.astype(np.float32)
+
+
+class AudioCarrier:
+    """Generate the analytic FM sound carrier at the IQ sample rate."""
+
+    def __init__(
+        self,
+        std: BroadcastStandard,
+        fs: int,
+        audio: Optional[np.ndarray],
+        has_audio: bool = True,
+        amplitude: float = 0.085,
+    ):
+        self.std = std
+        self.fs = int(fs)
+        self.has_audio = bool(has_audio and audio is not None and len(audio) > 0)
+        self.amplitude = amplitude if self.has_audio else 0.0
+        self.f_sound = float(std.sound_offset_mhz) * 1e6
+        self.deviation = float(std.sound_deviation_khz) * 1e3
+        if self.has_audio:
+            self.audio = preemphasize(audio, std.preemphasis_us * 1e-6)
+        else:
+            self.audio = None
+        self.integral = 0.0
+        self.n_generated = 0
+        self.phase0 = 0.0
+
+    def generate(self, t_abs_start: float, n: int) -> np.ndarray:
+        if not self.has_audio:
+            return np.zeros(n, dtype=np.complex64)
+        t = t_abs_start + np.arange(n, dtype=np.float64) / self.fs
+        x = self.audio
+        idx = t * AUDIO_RATE
+        valid = (idx >= 0.0) & (idx < (len(x) - 1))
+        m = np.zeros(n, dtype=np.float64)
+        if np.any(valid):
+            iv = idx[valid]
+            i0 = np.floor(iv).astype(np.int64)
+            frac = iv - i0
+            # Clip in case of a fractional floating-point overshoot.
+            i0 = np.clip(i0, 0, len(x) - 2)
+            m[valid] = x[i0] * (1.0 - frac) + x[i0 + 1] * frac
+        t_rel = (self.n_generated + np.arange(n, dtype=np.float64)) / self.fs
+        cum = self.integral + np.cumsum(m, dtype=np.float64) / self.fs
+        self.integral += float(np.sum(m, dtype=np.float64) / self.fs)
+        self.n_generated += n
+        phase = (
+            2.0 * math.pi * self.f_sound * t_rel
+            + 2.0 * math.pi * self.deviation * cum
+            + self.phase0
+        )
+        return (self.amplitude * np.exp(1j * phase)).astype(np.complex64)
+
+
+# ---------------------------------------------------------------------------
+# Channel / "air"
+# ---------------------------------------------------------------------------
+class ChannelSimulator:
+    """Multipath, AWGN, interference, mains hum and impulse noise."""
+
+    def __init__(self, settings: RenderSettings, fs: int, use_gpu: bool = True):
+        self.settings = settings
+        self.fs = int(fs)
+        self.use_gpu = bool(use_gpu and gpu.available())
+        self.seed = int(settings.seed)
+        self.sigma = 0.45 * (10.0 ** (-settings.snr_db / 20.0))
+        self.ghost_amount = max(0.0, min(1.0, settings.ghosting / 100.0))
+        self.interference = max(0.0, min(1.0, settings.interference / 100.0))
+        self.hum = max(0.0, min(1.0, settings.hum / 100.0))
+        self.impulse = max(0.0, min(1.0, settings.impulse / 100.0))
+        self.history = None
+        self.max_delay = 0
+        self.taps: List[Tuple[int, complex]] = []
+        if self.ghost_amount > 0.0005:
+            delay_us = (1.7, 4.9, 11.3)
+            gains = (0.62, 0.34, 0.20)
+            phases = (2.1, 4.7, 1.3)
+            for d_us, g, ph in zip(delay_us, gains, phases):
+                d = max(1, int(round(d_us * 1e-6 * self.fs)))
+                self.taps.append((d, complex(g * self.ghost_amount * np.exp(1j * ph))))
+            self.max_delay = max(d for d, _ in self.taps)
+
+        # Co-channel / adjacent-channel interference tones.  The last one sits
+        # just beside the sound carrier, so it is audible as a whistle.
+        self.tones = []
+        if self.interference > 0.0005:
+            self.tones = [
+                (1.15e6, 0.13 * self.interference, 0.7),
+                (2.35e6, 0.08 * self.interference, 2.1),
+                (
+                    float(settings.tx_std_obj.sound_offset_mhz) * 1e6 + 35e3,
+                    0.055 * self.interference,
+                    4.0,
+                ),
+            ]
+
+    def process(self, iq: np.ndarray, frame_idx: int, t_abs_start: float) -> np.ndarray:
+        n = iq.size
+        use_gpu = self.use_gpu and gpu.available()
+        if use_gpu:
+            cp = gpu.cupy()
+            x = cp.asarray(iq, dtype=cp.complex64)
+            xp = cp
+        else:
+            cp = None
+            x = np.asarray(iq, dtype=np.complex64)
+            xp = np
+
+        y = x.copy()
+
+        # Multipath: a handful of discrete reflections.  Delayed tails from
+        # the previous frame are kept so the effect is continuous.
+        if self.taps:
+            if self.history is None or self.history.size != self.max_delay:
+                self.history = xp.zeros(self.max_delay, dtype=xp.complex64)
+            for delay, gain in self.taps:
+                if delay <= 0:
+                    y += gain * x
+                else:
+                    y[delay:] += gain * x[:-delay]
+                    y[:delay] += gain * self.history[-delay:]
+            self.history = x[-self.max_delay:].copy()
+
+        # AWGN.
+        if self.sigma > 0.0:
+            rng = xp.random.default_rng(self.seed + int(frame_idx))
+            noise = rng.standard_normal(n).astype(xp.float32).astype(xp.complex64)
+            noise += 1j * rng.standard_normal(n).astype(xp.float32).astype(xp.complex64)
+            y += self.sigma * noise
+
+        t = t_abs_start + xp.arange(n, dtype=xp.float64) / self.fs
+
+        # Narrowband interference.
+        for freq, amp, phase in self.tones:
+            y += amp * xp.exp(1j * (2.0 * math.pi * freq * t + phase)).astype(xp.complex64)
+
+        # Mains hum: amplitude modulation of the whole carrier.
+        if self.hum > 0.0:
+            h = 0.12 * self.hum
+            y *= (1.0 + h * xp.sin(2.0 * math.pi * 50.0 * t + 0.3)).astype(xp.float32)
+
+        # Impulse / sparkle noise.  Build the sparse impulse train on the CPU
+        # (only a few dozen events per frame) and add it to the chosen array.
+        if self.impulse > 0.0:
+            rng_np = np.random.default_rng(self.seed * 7919 + int(frame_idx))
+            rate = 500.0 * self.impulse
+            count = int(rng_np.poisson(rate * n / self.fs))
+            if count > 0:
+                positions = rng_np.integers(0, n, size=count)
+                amps = (
+                    (0.18 + 0.82 * rng_np.random(count))
+                    * 0.7
+                    * np.exp(1j * 2.0 * math.pi * rng_np.random(count))
+                )
+                klen = min(28, n)
+                kernel = np.exp(-np.arange(klen, dtype=np.float64) / 6.0)
+                train = np.zeros(n, dtype=np.complex64)
+                for pos, amp in zip(positions, amps):
+                    end = min(n, int(pos) + klen)
+                    train[int(pos):end] += (amp * kernel[: end - int(pos)]).astype(np.complex64)
+                if use_gpu:
+                    y += cp.asarray(train)
+                else:
+                    y += train
+
+        if use_gpu:
+            return cp.asnumpy(y.astype(cp.complex64))
+        return y.astype(np.complex64)

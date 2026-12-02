@@ -1,0 +1,5 @@
+# Optional CUDA acceleration for NVIDIA GPUs.
+# Installs CuPy plus the CUDA 13 toolkit wheels; if your driver/toolkit is
+# different, replace cupy-cuda13x with the matching cupy-cuda12x/cupy-cuda11x.
+-r requirements.txt
+cupy-cuda13x[ctk]==14.2.0

@@ -1,0 +1,16 @@
+# Local Python environment and temporary processing files
+venv/
+temp/
+__pycache__/
+*.py[cod]
+
+# Local FFmpeg binaries (too large for the repository; see ffmpeg/README.md)
+ffmpeg/*
+!ffmpeg/README.md
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

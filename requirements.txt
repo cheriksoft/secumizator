@@ -1,0 +1,5 @@
+# Secumizator — core dependencies (Windows/Linux, CPU).
+numpy==2.5.5
+scipy==1.18.1
+PySide6==6.12.1
+pillow==13.0.0

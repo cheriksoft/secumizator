@@ -1,0 +1,644 @@
+"""Receiver: IF filtering, synchronous detection, colour decoding and audio."""
+from __future__ import annotations
+
+import math
+from typing import List, Optional, Tuple
+
+import numpy as np
+from scipy import signal
+
+from .composite import BLANK_LEVEL, FrameGeometry, make_geometry
+from .settings import RenderSettings
+from .standards import ColorSystem
+from .vhs import VHSProfile
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def _sos_state(sos: np.ndarray) -> np.ndarray:
+    return np.zeros((sos.shape[0], 2), dtype=np.float64)
+
+
+def _resample_rows(a: np.ndarray, out_w: int = 720) -> np.ndarray:
+    rows, n = a.shape
+    if n == out_w:
+        return a.astype(np.float32, copy=False)
+    x_old = np.arange(n, dtype=np.float64)
+    x_new = np.linspace(0.0, n - 1.0, out_w, dtype=np.float64)
+    out = np.empty((rows, out_w), dtype=np.float32)
+    for i in range(rows):
+        out[i] = np.interp(x_new, x_old, a[i])
+    return out
+
+
+def _lowpass_mask(n: int, fs: int, cutoff: float, rolloff: float, order: int = 4) -> np.ndarray:
+    # Full FFT grid: the colour signals are complex and therefore need a
+    # two-sided low-pass mask.
+    f = np.fft.fftfreq(n, d=1.0 / fs)
+    mask = 1.0 / np.sqrt(1.0 + (np.abs(f) / max(cutoff, 1.0)) ** (2 * order))
+    return mask.astype(np.float32)
+
+
+def _take_or_blank(
+    buf: np.ndarray,
+    buf_start: int,
+    idx: np.ndarray,
+    fill: float = BLANK_LEVEL,
+) -> np.ndarray:
+    rel = idx - int(buf_start)
+    out = np.full(idx.shape, fill, dtype=np.float32)
+    valid = (rel >= 0) & (rel < buf.size)
+    if np.any(valid):
+        out[valid] = buf[rel[valid]]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# IF / video front end
+# ---------------------------------------------------------------------------
+class ReceiverFrontEnd:
+    """Mix the IQ down with a possibly detuned LO and detect the video."""
+
+    def __init__(self, settings: RenderSettings, fs: int):
+        self.settings = settings
+        self.fs = int(fs)
+        self.rx_std = settings.rx_std_obj
+        self.rx_color = settings.rx_color_obj
+        self.use_cuda = bool(settings.use_cuda)
+        self.offset = settings.freq_offset_hz
+        self.bandwidth = max(5.0, float(settings.bandwidth))
+
+        cutoff = self.rx_std.video_bw_mhz * 1e6 * self.bandwidth / 100.0
+        cutoff = max(0.35e6, min(cutoff, 0.46 * self.fs))
+        self.video_sos = signal.butter(4, cutoff, btype="low", fs=self.fs, output="sos")
+        self.video_zi = _sos_state(self.video_sos)
+
+        # Luma channel: remove the colour subcarrier and limit the bandwidth.
+        if self.rx_color.is_secam:
+            lo = max(0.4e6, 3.55e6)
+            hi = min(0.46 * self.fs, 4.95e6)
+            self.luma_notch = signal.butter(
+                2, [lo, hi], btype="bandstop", fs=self.fs, output="sos"
+            )
+            luma_cut = 3.65e6
+        else:
+            fsc = self.rx_color.fsc
+            bw = max(0.45e6, fsc / 5.0)
+            lo = max(0.2e6, fsc - 0.5 * bw)
+            hi = min(0.475 * self.fs, fsc + 0.5 * bw)
+            self.luma_notch = signal.butter(
+                2, [lo, hi], btype="bandstop", fs=self.fs, output="sos"
+            )
+            luma_cut = min(
+                self.rx_std.video_bw_mhz * 1e6 * 0.95,
+                4.45e6,
+                max(2.8e6, fsc * 0.98),
+            )
+        luma_cut = max(1.0e6, min(luma_cut, 0.46 * self.fs))
+        self.luma_sos = signal.butter(4, luma_cut, btype="low", fs=self.fs, output="sos")
+        self.luma_zi = _sos_state(self.luma_notch)
+        self.luma_lp_zi = _sos_state(self.luma_sos)
+
+        self.mixer_phase = 0.0
+        self.n_processed = 0
+
+    def process_chunk(self, iq: np.ndarray, start_sample: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        n = iq.size
+        if self.offset != 0.0:
+            phase = self.mixer_phase + (2.0 * math.pi * self.offset / self.fs) * np.arange(n, dtype=np.float64)
+            iq_shift = (iq * np.exp(-1j * phase)).astype(np.complex64)
+            self.mixer_phase = float(
+                (self.mixer_phase + 2.0 * math.pi * self.offset * n / self.fs) % (2.0 * math.pi)
+            )
+        else:
+            iq_shift = np.asarray(iq, dtype=np.complex64)
+
+        rf = np.real(iq_shift).astype(np.float32)
+        comp_full, self.video_zi = signal.sosfilt(
+            self.video_sos, rf, zi=self.video_zi
+        )
+        comp_full = comp_full.astype(np.float32)
+
+        notched, self.luma_zi = signal.sosfilt(
+            self.luma_notch, comp_full, zi=self.luma_zi
+        )
+        comp_luma, self.luma_lp_zi = signal.sosfilt(
+            self.luma_sos, notched, zi=self.luma_lp_zi
+        )
+        self.n_processed += n
+        return comp_full.astype(np.float32), comp_luma.astype(np.float32), iq_shift
+
+
+# ---------------------------------------------------------------------------
+# Video decoder
+# ---------------------------------------------------------------------------
+class VideoDecoder:
+    """Decode composite samples into deinterlaced, frame-doubled RGB frames."""
+
+    def __init__(
+        self,
+        settings: RenderSettings,
+        fs: int,
+        time_offset: float = 0.0,
+    ):
+        self.settings = settings
+        self.fs = int(fs)
+        self.rx_std = settings.rx_std_obj
+        self.rx_color = settings.rx_color_obj
+        self.time_offset = float(time_offset)
+        self.field_rate = self.rx_std.field_rate
+        self.geom: FrameGeometry = make_geometry(self.rx_std, self.fs)
+        self.geom.burst_n = int(
+            round(self.rx_std.burst_cycles / self.rx_color.fsc * self.fs)
+        )
+        self.geom.bp_blank_start = (
+            self.geom.sync_n + self.geom.burst_start + self.geom.burst_n + 2
+        )
+        self.geom.bp_blank_end = max(
+            self.geom.bp_blank_start + 4,
+            self.geom.sync_n + self.geom.backporch_n - 3,
+        )
+        self.seg_len = self.geom.active_offset + self.geom.active_n
+        self.burst_n = self.geom.burst_n
+        self.vhs = VHSProfile.from_settings(settings)
+
+        self.buf_full: Optional[np.ndarray] = None
+        self.buf_luma: Optional[np.ndarray] = None
+        self.buf_start = 0
+        self.next_field = int(math.ceil(self.time_offset * self.field_rate - 1e-9))
+        self.next_field = max(0, self.next_field)
+
+        self.chroma_mask = _lowpass_mask(
+            self.geom.active_n, self.fs, 1.15e6, 0.5e6, order=4
+        )
+        self.secam_mask = _lowpass_mask(
+            self.geom.active_n, self.fs, 0.62e6, 0.28e6, order=4
+        )
+        self.secam_prev_u = np.zeros(self.geom.active_n, dtype=np.float32)
+        self.secam_prev_v = np.zeros(self.geom.active_n, dtype=np.float32)
+        self._jitter_rng_seed = int(settings.seed)
+
+    # -- buffer management -------------------------------------------------
+    def feed(
+        self,
+        comp_full: np.ndarray,
+        comp_luma: np.ndarray,
+        start_sample: int,
+    ) -> List[Tuple[int, np.ndarray]]:
+        start_sample = int(start_sample)
+        if self.buf_full is None:
+            self.buf_full = np.asarray(comp_full, dtype=np.float32).copy()
+            self.buf_luma = np.asarray(comp_luma, dtype=np.float32).copy()
+            self.buf_start = start_sample
+        else:
+            if start_sample != self.buf_start + self.buf_full.size:
+                # This should not happen in normal streaming; handle gracefully
+                # by resetting if the gap is large.
+                if start_sample > self.buf_start + self.buf_full.size:
+                    gap = start_sample - (self.buf_start + self.buf_full.size)
+                    self.buf_full = np.concatenate(
+                        [self.buf_full, np.full(gap, BLANK_LEVEL, dtype=np.float32)]
+                    )
+                    self.buf_luma = np.concatenate(
+                        [self.buf_luma, np.full(gap, BLANK_LEVEL, dtype=np.float32)]
+                    )
+            self.buf_full = np.concatenate(
+                [self.buf_full, np.asarray(comp_full, dtype=np.float32)]
+            )
+            self.buf_luma = np.concatenate(
+                [self.buf_luma, np.asarray(comp_luma, dtype=np.float32)]
+            )
+        return self._decode_ready()
+
+    def flush(self, end_sample: int) -> List[Tuple[int, np.ndarray]]:
+        """Decode all fields that begin before ``end_sample`` (relative)."""
+        if self.buf_full is None:
+            return []
+        end_time = self.time_offset + float(end_sample) / self.fs
+        out: List[Tuple[int, np.ndarray]] = []
+        guard = 0
+        while self.next_field / self.field_rate < end_time - 1e-9 and guard < 1000000:
+            guard += 1
+            out.append((self.next_field, self._decode_field(self.next_field)))
+            self.next_field += 1
+        self._trim()
+        return out
+
+    def _decode_ready(self) -> List[Tuple[int, np.ndarray]]:
+        out: List[Tuple[int, np.ndarray]] = []
+        if self.buf_full is None:
+            return out
+        buf_end = self.buf_start + self.buf_full.size
+        guard = 0
+        while guard < 100000:
+            guard += 1
+            field_start = self.next_field / self.field_rate
+            field_end_sample = int(
+                math.floor((field_start + self.rx_std.field_time - self.time_offset) * self.fs)
+            )
+            if field_end_sample > buf_end:
+                break
+            out.append((self.next_field, self._decode_field(self.next_field)))
+            self.next_field += 1
+        self._trim()
+        return out
+
+    def _trim(self) -> None:
+        if self.buf_full is None:
+            return
+        next_start_sample = (self.next_field / self.field_rate - self.time_offset) * self.fs
+        keep_from = int(math.floor(next_start_sample - 0.002 * self.fs))
+        k = keep_from - self.buf_start
+        if k > 0:
+            k = min(k, self.buf_full.size)
+            self.buf_full = self.buf_full[k:]
+            self.buf_luma = self.buf_luma[k:]
+            self.buf_start += k
+
+    # -- field decoding ----------------------------------------------------
+    def _decode_field(self, field_idx: int) -> np.ndarray:
+        g = self.geom
+        std = self.rx_std
+        color = self.rx_color
+        L = std.field_active_lines
+        n = g.active_n
+        odd = (field_idx & 1) != 0
+        line_offset = 0.5 if odd else 0.0
+        field_start = field_idx / self.field_rate
+        global_base = field_idx * (std.lines / 2.0)
+
+        rng = np.random.default_rng(self.settings.seed + field_idx * 7919)
+        sync_jitter = max(0.0, float(self.settings.sync_jitter)) / 100.0
+        noise_jitter = max(0.0, (25.0 - self.settings.snr_db) / 25.0)
+        jitter_frac = sync_jitter * 0.008 + noise_jitter * 0.004
+        if self.vhs is not None:
+            jitter_frac += self.vhs.jitter_line_frac
+        jitter_sigma = jitter_frac * std.line_time * self.fs
+        jitter = rng.normal(0.0, jitter_sigma, size=L) if jitter_sigma > 1e-9 else np.zeros(L)
+
+        wow_time = 0.0
+        if self.vhs is not None:
+            wow_time = (
+                self.vhs.wow_line_frac
+                * std.line_time
+                * math.sin(2.0 * math.pi * 0.65 * field_idx / self.field_rate + 0.6)
+            )
+
+        line_starts = np.empty(L, dtype=np.int64)
+        line_start_times = np.empty(L, dtype=np.float64)
+        global_lines = np.empty(L, dtype=np.float64)
+        for l in range(L):
+            t_line = field_start + (std.vblank_lines + line_offset + l) * std.line_time + wow_time
+            t_line += float(jitter[l]) / self.fs
+            line_start_times[l] = t_line
+            line_starts[l] = int(round((t_line - self.time_offset) * self.fs))
+            global_lines[l] = global_base + std.vblank_lines + line_offset + l
+
+        seg_idx = line_starts[:, None] + np.arange(self.seg_len, dtype=np.int64)[None, :]
+        assert self.buf_full is not None and self.buf_luma is not None
+        full_seg = _take_or_blank(self.buf_full, self.buf_start, seg_idx, BLANK_LEVEL)
+        luma_seg = _take_or_blank(self.buf_luma, self.buf_start, seg_idx, BLANK_LEVEL)
+
+        # AGC / DC restoration from the sync tip and the back porch.
+        s0 = min(4, max(1, g.sync_n // 4))
+        s1 = max(s0 + 2, g.sync_n - 4)
+        sync_level = np.percentile(full_seg[:, s0:s1], 8, axis=1).astype(np.float32)
+        blank_level = np.median(
+            full_seg[:, g.bp_blank_start:g.bp_blank_end], axis=1
+        ).astype(np.float32)
+        denom = np.maximum(blank_level - sync_level, 0.025)
+        scale = np.clip(0.3 / denom, 0.25, 6.0).astype(np.float32)
+        full_norm = (full_seg - sync_level[:, None]) * scale[:, None]
+        luma_norm = (luma_seg - sync_level[:, None]) * scale[:, None]
+
+        a0 = g.active_offset
+        a1 = a0 + n
+        full_a = full_norm[:, a0:a1]
+        luma_a = luma_norm[:, a0:a1]
+        y = (luma_a - BLANK_LEVEL) * (1.0 / 0.7)
+        c = full_a - luma_a
+        y = np.clip(y, 0.0, 1.0).astype(np.float32)
+
+        t_active = line_start_times[:, None] + (
+            (g.active_offset + np.arange(n, dtype=np.float64))[None, :] / self.fs
+        )
+
+        if color.is_secam:
+            u, v = self._decode_secam(c, t_active, global_lines)
+        else:
+            u, v = self._decode_pal_ntsc(c, full_seg, t_active, global_lines, scale)
+
+        # SECAM FM chroma is very sensitive at the line edges because the
+        # transmitter gates the carrier there.  Replace the noisy edge
+        # samples with the local colour just inside the line: this removes
+        # the digital side fringes without painting a grey border.
+        if color.is_secam:
+            edge = max(8, int(round(n * 0.022)))
+            edge = min(edge, max(2, n // 4))
+            u[:, :edge] = np.median(u[:, edge:2 * edge + 1], axis=1, keepdims=True)
+            v[:, :edge] = np.median(v[:, edge:2 * edge + 1], axis=1, keepdims=True)
+            u[:, -edge:] = np.median(u[:, -2 * edge - 1:-edge], axis=1, keepdims=True)
+            v[:, -edge:] = np.median(v[:, -2 * edge - 1:-edge], axis=1, keepdims=True)
+
+        u = np.clip(u, -1.2, 1.2).astype(np.float32)
+        v = np.clip(v, -1.2, 1.2).astype(np.float32)
+        y720 = _resample_rows(y, 720)
+        u720 = _resample_rows(u, 720)
+        v720 = _resample_rows(v, 720)
+
+        if self.vhs is not None:
+            sat = float(self.vhs.saturation)
+            u720 *= sat
+            v720 *= sat
+            d = int(self.vhs.chroma_delay_px)
+            if d > 0:
+                u720 = np.concatenate(
+                    [np.zeros((L, d), dtype=np.float32), u720[:, :-d]], axis=1
+                )
+                v720 = np.concatenate(
+                    [np.zeros((L, d), dtype=np.float32), v720[:, :-d]], axis=1
+                )
+
+        r = y720 + 1.140 * v720
+        gg = y720 - 0.395 * u720 - 0.581 * v720
+        b = y720 + 2.032 * u720
+        rgb = np.stack([r, gg, b], axis=2)
+        rgb = np.clip(rgb, 0.0, 1.0)
+        rgb8 = (rgb * 255.0 + 0.5).astype(np.uint8)
+        if self.vhs is not None:
+            rgb8 = self._vhs_field_artifacts(rgb8, rng)
+        return np.repeat(rgb8, 2, axis=0)
+
+    def _vhs_field_artifacts(self, rgb8: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Tape dropouts and the noisy head-switching band at the bottom."""
+        if self.vhs is None:
+            return rgb8
+        out = rgb8.copy()
+        lines, width, _ = out.shape
+        head = min(int(self.vhs.head_switch_lines), max(0, lines - 4))
+        safe_bottom = max(4, lines - head - 2)
+        drop_count = int(rng.poisson(self.vhs.dropout_rate_per_field))
+        for _ in range(drop_count):
+            line = int(rng.integers(0, max(1, safe_bottom)))
+            x0 = int(rng.integers(0, max(1, width - 16)))
+            length = int(rng.integers(10, 90))
+            x1 = min(width, x0 + length)
+            # A dropout is a soft bright/dark streak, not a pixel-noise block.
+            wave = np.maximum(
+                np.sin(np.linspace(0.0, math.pi, x1 - x0, dtype=np.float32)), 0.0
+            )
+            alpha = (wave ** 0.75) * 0.8
+            target = 245.0 if rng.random() < 0.5 else 18.0
+            seg = out[line, x0:x1].astype(np.float32)
+            seg = seg * (1.0 - alpha[:, None]) + target * alpha[:, None]
+            out[line, x0:x1] = np.clip(seg, 0, 255).astype(np.uint8)
+            if x1 - x0 >= 3:
+                padded = np.pad(
+                    out[line].astype(np.float32), ((1, 1), (0, 0)), mode="edge"
+                )
+                out[line] = np.clip(
+                    0.25 * padded[:-2] + 0.5 * padded[1:-1] + 0.25 * padded[2:],
+                    0,
+                    255,
+                ).astype(np.uint8)
+
+        if head > 0:
+            band = out[-head:].astype(np.float32)
+            # Head switching on a real VHS tape is not random snow: it is the
+            # last few video lines with a horizontal time-base error and
+            # softness.  Use the actual picture content, not a noise field.
+            base_shift = float(self.vhs.head_shift_px)
+            for i in range(head):
+                phase = (i + 1) / float(head)
+                shift = int(
+                    round(
+                        base_shift * (phase ** 1.25)
+                        + 1.5 * math.sin(2.0 * math.pi * 1.3 * phase + 0.6)
+                    )
+                )
+                if shift:
+                    band[i] = self._shift_rgb_line(band[i], shift)
+            if head > 1:
+                band[1:] = band[1:] * 0.72 + band[:-1] * 0.28
+            padded = np.pad(band, ((0, 0), (1, 1), (0, 0)), mode="edge")
+            band = (
+                0.25 * padded[:, :-2]
+                + 0.50 * padded[:, 1:-1]
+                + 0.25 * padded[:, 2:]
+            )
+            out[-head:] = np.clip(band, 0, 255).astype(np.uint8)
+        return out
+
+    @staticmethod
+    def _shift_rgb_line(line: np.ndarray, shift: int) -> np.ndarray:
+        """Shift one RGB line horizontally, filling the edge with its border."""
+        width = line.shape[0]
+        out = np.empty_like(line)
+        if shift > 0:
+            s = min(shift, width - 1)
+            out[:s] = line[0]
+            out[s:] = line[:-s]
+        elif shift < 0:
+            s = min(-shift, width - 1)
+            out[-s:] = line[-1]
+            out[:-s] = line[s:]
+        else:
+            out[:] = line
+        return out
+
+    def _decode_pal_ntsc(
+        self,
+        c: np.ndarray,
+        full_seg: np.ndarray,
+        t_active: np.ndarray,
+        global_lines: np.ndarray,
+        norm_scale: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        g = self.geom
+        color = self.rx_color
+        L, n = c.shape
+        b0 = g.sync_n + g.burst_start
+        b1 = b0 + self.burst_n
+        burst = full_seg[:, b0:b1].astype(np.float64)
+        burst = burst - np.mean(burst, axis=1, keepdims=True)
+        t_burst = (
+            (t_active[:, 0] - (g.active_offset / self.fs))[:, None]
+            + (np.arange(self.burst_n, dtype=np.float64)[None, :] / self.fs)
+            + (b0 / self.fs)
+        )
+        ph_b = 2.0 * math.pi * color.fsc * t_burst
+        B = np.sum(burst * np.exp(-1j * ph_b), axis=1)
+        burst_amp = (2.0 * np.abs(B) / max(1, self.burst_n)).astype(np.float32)
+        phases = np.angle(B).astype(np.float64)
+        valid = burst_amp > 0.012
+        gl = np.round(global_lines).astype(np.int64)
+
+        # Nominal transmitted burst phase.  PAL switches it by 90 degrees on
+        # alternate lines; NTSC is fixed.  Mixing with the *measured* phase
+        # removes the channel phase, while the final rotation by the *nominal*
+        # phase removes the modulation reference.  Using the measured phase for
+        # both would leave the channel's phase shift in the hue.
+        if color.system is ColorSystem.PAL:
+            ph_nom = np.radians(135.0 + 90.0 * (gl & 1)).astype(np.float64)
+        else:
+            ph_nom = np.full(L, math.pi, dtype=np.float64)
+
+        ph = np.empty(L, dtype=np.float64)
+        theta_est = 0.0
+        for i in range(L):
+            if valid[i]:
+                d = phases[i] - ph_nom[i] - theta_est
+                d = math.atan2(math.sin(d), math.cos(d))
+                theta_est += 0.25 * d
+                ph[i] = phases[i]
+            else:
+                ph[i] = ph_nom[i] + theta_est
+        # The AGC normalisation has already scaled the active chroma by
+        # ``norm_scale``.  Compare the burst after the same normalisation, so
+        # the ACC restores the standard 0.15 burst level and the chroma
+        # coefficient stays known.
+        gain = np.ones(L, dtype=np.float32)
+        denom = np.maximum(burst_amp[valid] * norm_scale[valid], 1e-6)
+        gain[valid] = np.clip(0.15 / denom, 0.5, 4.0)
+
+        phase = 2.0 * math.pi * color.fsc * t_active
+        demod = c.astype(np.complex64) * np.exp(-1j * (phase + ph[:, None])).astype(np.complex64)
+        spec = np.fft.fft(demod, axis=1)
+        spec *= self.chroma_mask[None, :]
+        demod = np.fft.ifft(spec, axis=1)
+        a = 2.0 * demod * np.exp(1j * ph_nom[:, None])
+        # The transmitter used a chroma coefficient of 0.45.  Undo it after
+        # ACC so the returned U/V are standard BT.601 colour differences.
+        chroma_gain = gain / 0.45
+        v = a.real.astype(np.float32) * chroma_gain[:, None]
+        u = (-a.imag).astype(np.float32) * chroma_gain[:, None]
+
+        if color.system is ColorSystem.PAL:
+            s = np.where((gl & 1) == 0, 1.0, -1.0).astype(np.float32)
+            v = v * s[:, None]
+        return u, v
+
+    def _decode_secam(
+        self,
+        c: np.ndarray,
+        t_active: np.ndarray,
+        global_lines: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        color = self.rx_color
+        L, n = c.shape
+        gl = np.round(global_lines).astype(np.int64)
+        parity = (gl & 1)
+        centers = np.where(parity == 0, color.secam_db, color.secam_dr).astype(np.float64)
+        mix = np.exp(-1j * 2.0 * math.pi * centers[:, None] * t_active)
+        base = c.astype(np.complex64) * mix.astype(np.complex64)
+        spec = np.fft.fft(base, axis=1)
+        spec *= self.secam_mask[None, :]
+        base = np.fft.ifft(spec, axis=1)
+        d = base[:, 1:] * np.conj(base[:, :-1])
+        freq = np.angle(d) / (2.0 * math.pi / self.fs)
+        m = np.empty((L, n), dtype=np.float32)
+        m[:, 0] = freq[:, 0] / color.secam_dev if n > 1 else 0.0
+        m[:, 1:] = (freq / color.secam_dev).astype(np.float32)
+        m = np.clip(m, -1.6, 1.6)
+        u_line = m / 1.5
+        v_line = -m / 1.9
+
+        u = np.empty_like(m)
+        v = np.empty_like(m)
+        prev_u = self.secam_prev_u
+        prev_v = self.secam_prev_v
+        for i in range(L):
+            if parity[i] == 0:
+                u[i] = u_line[i]
+                v[i] = prev_v
+                prev_u = u[i].copy()
+            else:
+                v[i] = v_line[i]
+                u[i] = prev_u
+                prev_v = v[i].copy()
+        self.secam_prev_u = prev_u
+        self.secam_prev_v = prev_v
+        return u, v
+
+
+# ---------------------------------------------------------------------------
+# Audio decoder
+# ---------------------------------------------------------------------------
+class AudioDecoder:
+    """Extract the FM sound carrier from the IQ and demodulate it."""
+
+    DECIM = 32
+
+    def __init__(self, settings: RenderSettings, fs: int):
+        self.settings = settings
+        self.fs = int(fs)
+        self.tx_std = settings.tx_std_obj
+        self.rx_std = settings.rx_std_obj
+        self.f_sound = self.tx_std.sound_offset_mhz * 1e6
+        self.deviation = self.tx_std.sound_deviation_khz * 1e3
+        self.fs_dec = self.fs / float(self.DECIM)
+
+        # Complex low-pass around the sound carrier.
+        self.audio_cutoff = 125e3
+        self.audio_sos = signal.butter(
+            4, self.audio_cutoff, btype="low", fs=self.fs, output="sos"
+        )
+        self.audio_zi = np.zeros((self.audio_sos.shape[0], 2), dtype=np.complex128)
+
+        # Audio-domain filters at the decimated rate.
+        self.hp_sos = signal.butter(2, 80.0, btype="high", fs=self.fs_dec, output="sos")
+        self.hp_zi = _sos_state(self.hp_sos)
+        self.lp_sos = signal.butter(4, 15000.0, btype="low", fs=self.fs_dec, output="sos")
+        self.lp_zi = _sos_state(self.lp_sos)
+
+        rc = self.rx_std.preemphasis_us * 1e-6
+        dt = 1.0 / self.fs_dec
+        self.deemph_alpha = dt / (rc + dt)
+        self.deemph_b = np.array([self.deemph_alpha], dtype=np.float64)
+        self.deemph_a = np.array([1.0, -(1.0 - self.deemph_alpha)], dtype=np.float64)
+        self.deemph_zi = np.zeros(1, dtype=np.float64)
+
+        self.mixer_phase = 0.0
+        self.total_in = 0
+        self.prev_base = None
+
+    def process(self, iq_shift: np.ndarray, start_sample: int) -> np.ndarray:
+        n = iq_shift.size
+        phase = self.mixer_phase + (2.0 * math.pi * self.f_sound / self.fs) * np.arange(n, dtype=np.float64)
+        base = iq_shift * np.exp(-1j * phase).astype(np.complex64)
+        self.mixer_phase = float(
+            (self.mixer_phase + 2.0 * math.pi * self.f_sound * n / self.fs) % (2.0 * math.pi)
+        )
+        base, self.audio_zi = signal.sosfilt(self.audio_sos, base, zi=self.audio_zi)
+
+        # Decimate with a persistent phase so chunks concatenate seamlessly.
+        rem = self.total_in % self.DECIM
+        first = (-rem) % self.DECIM
+        dec = base[first:: self.DECIM]
+        self.total_in += n
+        if dec.size == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        if self.prev_base is None:
+            joined = dec
+            diff = joined[1:] * np.conj(joined[:-1])
+            freq = np.angle(diff) / (2.0 * math.pi / self.fs_dec)
+            audio = np.empty(dec.size, dtype=np.float32)
+            audio[0] = 0.0
+            audio[1:] = (freq / self.deviation).astype(np.float32)
+        else:
+            joined = np.concatenate([self.prev_base[None], dec])
+            diff = joined[1:] * np.conj(joined[:-1])
+            freq = np.angle(diff) / (2.0 * math.pi / self.fs_dec)
+            audio = (freq / self.deviation).astype(np.float32)
+        self.prev_base = dec[-1].copy()
+
+        # Remove the FM carrier offset / DC and de-emphasise.
+        audio, self.hp_zi = signal.sosfilt(self.hp_sos, audio, zi=self.hp_zi)
+        y, zf = signal.lfilter(
+            self.deemph_b, self.deemph_a, audio, zi=self.deemph_zi
+        )
+        self.deemph_zi = zf
+        y, self.lp_zi = signal.sosfilt(self.lp_sos, y, zi=self.lp_zi)
+        return np.clip(y, -0.98, 0.98).astype(np.float32)
