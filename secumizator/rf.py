@@ -164,6 +164,20 @@ class AudioCarrier:
         self.integral = 0.0
         self.n_generated = 0
         self.phase0 = 0.0
+        self._gpu_t_cache = {}
+        self._audio_gpu = None
+        self._audio_t_gpu = None
+        self._integral_gpu = None
+        if self.use_gpu and self.has_audio:
+            try:
+                cp = gpu.cupy()
+                self._audio_gpu = cp.asarray(self._audio_f64)
+                self._audio_t_gpu = cp.asarray(self._audio_t)
+                self._integral_gpu = cp.float64(0.0)
+            except Exception:
+                self.use_gpu = False
+                self._audio_gpu = None
+                self._audio_t_gpu = None
 
     def generate(
         self,
@@ -176,6 +190,42 @@ class AudioCarrier:
                 cp = gpu.cupy()
                 return cp.zeros(n, dtype=cp.complex64)
             return np.zeros(n, dtype=np.complex64)
+        if self.use_gpu:
+            cp = gpu.cupy()
+            cached = self._gpu_t_cache.get(n)
+            if cached is None:
+                t_local = cp.arange(n, dtype=cp.float64) / cp.float64(self.fs)
+                cached = (t_local, t_local * cp.float64(AUDIO_RATE))
+                self._gpu_t_cache[n] = cached
+            t_local, t_rate = cached
+            idx = cp.float64(t_abs_start * AUDIO_RATE) + t_rate
+            m = cp.interp(idx, self._audio_t_gpu, self._audio_gpu)
+            audio_n = self._audio_t.size
+            if n and (
+                t_abs_start < 0.0
+                or t_abs_start + (n - 1) / self.fs >= (audio_n - 1) / AUDIO_RATE
+            ):
+                valid = (idx >= 0.0) & (idx < audio_n - 1)
+                m = cp.where(valid, m, cp.float64(0.0))
+            cum = self._integral_gpu + cp.cumsum(m, dtype=cp.float64) / self.fs
+            if n:
+                self._integral_gpu = cum[-1]
+            t_rel = cp.float64(self.n_generated / self.fs) + t_local
+            phase = (
+                2.0 * math.pi * self.f_sound * t_rel
+                + 2.0 * math.pi * self.deviation * cum
+                + self.phase0
+            )
+            carrier = cp.exp(1j * phase).astype(cp.complex64)
+            carrier *= self.amplitude
+            self.n_generated += n
+            if return_gpu:
+                # The carrier is normally produced on the audio worker thread
+                # and consumed by the main transmitter thread; CuPy's default
+                # stream keeps the two ordered.
+                return carrier
+            return cp.asnumpy(carrier)
+
         # One time base is reused for the audio lookup and the carrier phase.
         t_local = np.arange(n, dtype=np.float64) * (1.0 / self.fs)
         idx = t_abs_start * AUDIO_RATE + t_local * AUDIO_RATE
@@ -196,18 +246,6 @@ class AudioCarrier:
             + 2.0 * math.pi * self.deviation * cum
             + self.phase0
         )
-        if self.use_gpu:
-            cp = gpu.cupy()
-            ph = cp.asarray(phase, dtype=cp.float64)
-            carrier = cp.exp(1j * ph).astype(cp.complex64)
-            carrier *= self.amplitude
-            if return_gpu:
-                # The carrier may be produced on the audio worker thread and
-                # consumed by the main transmitter thread.  Complete the
-                # device work before handing the array over.
-                cp.cuda.Stream.null.synchronize()
-                return carrier
-            return cp.asnumpy(carrier)
         return (self.amplitude * np.exp(1j * phase)).astype(np.complex64)
 
 

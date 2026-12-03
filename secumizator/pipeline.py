@@ -1,4 +1,4 @@
-"""End-to-end transmit / receive simulation and preview."""
+﻿"""End-to-end transmit / receive simulation and preview."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -441,7 +441,11 @@ def _transmit(
             log(f"Звук: {audio.size/AUDIO_RATE:.2f} с, несущая +{tx_std.sound_offset_mhz:g} МГц")
 
     comp_gen = CompositeGenerator(
-        tx_std, tx_color, fs, use_gpu=settings.use_cuda and gpu.available()
+        tx_std,
+        tx_color,
+        fs,
+        use_gpu=settings.use_cuda and gpu.available(),
+        crosstalk=settings.secam_crosstalk,
     )
     vsb = VSBFilter(tx_std, fs, comp_gen.geom.frame_samples)
     audio_carrier = AudioCarrier(
@@ -509,8 +513,6 @@ def _transmit(
         t0 = frame_idx * tx_std.frame_time
         audio_future = None
         if audio_executor is not None:
-            # The FM sound carrier is independent of the vision chain; build
-            # it while the CPU/GPU are busy with composite + VSB.
             audio_future = audio_executor.submit(
                 audio_carrier.generate,
                 t0,
@@ -949,7 +951,11 @@ def preview_frame(
     )
 
     comp_gen = CompositeGenerator(
-        tx_std, tx_color, fs, use_gpu=settings.use_cuda and gpu.available()
+        tx_std,
+        tx_color,
+        fs,
+        use_gpu=settings.use_cuda and gpu.available(),
+        crosstalk=settings.secam_crosstalk,
     )
     vsb = VSBFilter(tx_std, fs, comp_gen.geom.frame_samples)
     channel = ChannelSimulator(settings, fs, use_gpu=settings.use_cuda and gpu.available())

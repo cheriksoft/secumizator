@@ -6,6 +6,7 @@ import math
 from typing import Optional
 
 import numpy as np
+from scipy import signal as sp_signal
 
 from . import gpu
 from .standards import BroadcastStandard, ColorParams, ColorSystem
@@ -125,10 +126,16 @@ class CompositeGenerator:
         color: ColorParams,
         fs: int,
         use_gpu: bool = False,
+        crosstalk: float = 0.0,
     ):
         self.std = std
         self.color = color
         self.fs = int(fs)
+        self.crosstalk = max(0.0, min(100.0, float(crosstalk))) / 100.0
+        detail_tau = 0.7e-6
+        detail_a = math.exp(-1.0 / (detail_tau * self.fs))
+        self._detail_b = np.asarray([1.0 - detail_a], dtype=np.float64)
+        self._detail_a = np.asarray([1.0, -detail_a], dtype=np.float64)
         self.geom = make_geometry(std, fs)
         self.burst_n = int(round(std.burst_cycles / self.color.fsc * fs))
         self.geom.burst_n = self.burst_n
@@ -211,9 +218,13 @@ class CompositeGenerator:
         self.use_gpu = bool(use_gpu and gpu.available())
         self._cp = gpu.cupy() if self.use_gpu else None
         self._gp = None
+        self._cs_signal = None
         if self.use_gpu:
             try:
                 cp = self._cp
+                from cupyx.scipy import signal as cs_signal
+
+                self._cs_signal = cs_signal
                 self._gp = {
                     "x0": cp.asarray(g.x0),
                     "x1": cp.asarray(g.x1),
@@ -229,6 +240,8 @@ class CompositeGenerator:
                     "burst_idx": cp.asarray(self._burst_idx),
                     "sync_idx": cp.asarray(sync_idx),
                     "vsync_mask": cp.asarray(vsync_mask),
+                    "detail_b": cp.asarray(self._detail_b),
+                    "detail_a": cp.asarray(self._detail_a),
                 }
             except Exception:
                 self.use_gpu = False
@@ -330,6 +343,15 @@ class CompositeGenerator:
                 1.5 * by_all,
                 -1.9 * ry_all,
             )
+            if self.crosstalk > 0.0:
+                # Luma detail leaks into the SECAM FM chroma, producing
+                # false colour on textured/low-saturation areas.
+                y_lag = self._cs_signal.lfilter(
+                    gp["detail_b"], gp["detail_a"], y_all, axis=1
+                )
+                hp_y = y_all - y_lag
+                gate = 0.3 + 0.7 / (1.0 + 2.5 * cp.abs(m))
+                m = m + cp.float32(self.crosstalk * 0.55) * hp_y * gate
             m = cp.clip(m, -1.2, 1.2).astype(cp.float64)
             center = cp.where(
                 line_odd == 0,
@@ -467,6 +489,14 @@ class CompositeGenerator:
         # Interpolate all active lines of both fields in one vector operation.
         y1, by1, ry1, u1, v1 = prepare(first, g.f1_src)
         y2, by2, ry2, u2, v2 = prepare(second, g.f2_src)
+        detail1 = detail2 = None
+        if self.color.is_secam and self.crosstalk > 0.0:
+            detail1 = y1 - sp_signal.lfilter(
+                self._detail_b, self._detail_a, y1, axis=1
+            )
+            detail2 = y2 - sp_signal.lfilter(
+                self._detail_b, self._detail_a, y2, axis=1
+            )
 
         comp = np.full(g.frame_samples, BLANK_LEVEL, dtype=np.float32)
         t_frame = frame_idx * std.frame_time
@@ -513,6 +543,10 @@ class CompositeGenerator:
                     m = -1.9 * ry_l
                     f_center = self.secam_dr
                     deviation = self.secam_dev_dr
+                if detail1 is not None:
+                    detail = detail1 if field == 0 else detail2
+                    gate = 0.3 + 0.7 / (1.0 + 2.5 * np.abs(m))
+                    m = m + self.crosstalk * 0.55 * detail[field_line] * gate
                 m = np.clip(m, -1.2, 1.2).astype(np.float64)
                 inst = f_center + deviation * m
                 phase = 2.0 * math.pi * np.cumsum(inst) / fs

@@ -1,4 +1,4 @@
-"""User-facing settings and derived RF/channel parameters."""
+﻿"""User-facing settings and derived RF/channel parameters."""
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
@@ -42,8 +42,9 @@ class RenderSettings:
     vhs_mode: str = "off"          # off / sp / lp / ep / svhs
     vhs_noise: float = 25.0        # tape wear / noise, 0..100
 
-    # SECAM decoder character: colour flares at vertical colour transitions.
-    secam_flare: float = 30.0      # 0..100
+    # SECAM decoder character: colour flares and Y/C cross-talk.
+    secam_flare: float = 30.0      # 0..100, edge flare strength
+    secam_crosstalk: float = 40.0  # 0..100, luma/chroma cross-talk
 
     # Frame-rate conversion when source fps != transmitter fps.
     # Blend is the fast, robust temporal interpolation used by default; mci
@@ -100,6 +101,8 @@ class RenderSettings:
             raise ValueError("Износ/шум VHS должен быть в диапазоне 0..100.")
         if not (0.0 <= float(self.secam_flare) <= 100.0):
             raise ValueError("СЕКАМ-факелы должны быть в диапазоне 0..100.")
+        if not (0.0 <= float(self.secam_crosstalk) <= 100.0):
+            raise ValueError("СЕКАМ Y/C-помехи должны быть в диапазоне 0..100.")
         if self.vhs_mode not in ("off", "sp", "lp", "ep", "svhs"):
             raise ValueError("Неизвестный режим VHS.")
         if self.frame_interp not in ("blend", "mci", "off"):
@@ -154,8 +157,13 @@ class RenderSettings:
         rx = self.rx_std_obj
         tape = "" if self.vhs_mode == "off" else f" | VHS {self.vhs_mode.upper()}"
         flare = ""
-        if self.rx_color_obj.is_secam and self.secam_flare > 0:
-            flare = f" | SECAM-факелы {self.secam_flare:.0f}%"
+        if self.rx_color_obj.is_secam and (
+            self.secam_flare > 0 or self.secam_crosstalk > 0
+        ):
+            flare = (
+                f" | SECAM-факелы {self.secam_flare:.0f}%"
+                f" / Y/C {self.secam_crosstalk:.0f}%"
+            )
         return (
             f"TX {tx.key}/{self.tx_color} {tx.lines}i -> "
             f"RX {rx.key}/{self.rx_color} {rx.lines}i | "

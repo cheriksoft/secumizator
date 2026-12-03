@@ -1,4 +1,4 @@
-"""Receiver: IF filtering, synchronous detection, colour decoding and audio."""
+﻿"""Receiver: IF filtering, synchronous detection, colour decoding and audio."""
 from __future__ import annotations
 
 import math
@@ -70,7 +70,7 @@ def _take_or_blank_gpu(
     cp = gpu.cupy()
     rel = idx - int(buf_start)
     if idx.size and rel[0, 0] >= 0 and rel[-1, -1] < buf.size:
-        return buf[rel]
+        return cp.take(buf, rel)
     flat = rel.ravel()
     valid = (flat >= 0) & (flat < buf.size)
     vals = cp.take(buf, cp.clip(flat, 0, buf.size - 1))
@@ -280,6 +280,13 @@ class VideoDecoder:
         flare_a = math.exp(-1.0 / (flare_tau * self.fs))
         self._flare_b = np.asarray([1.0 - flare_a], dtype=np.float64)
         self._flare_a = np.asarray([1.0, -flare_a], dtype=np.float64)
+        self.secam_crosstalk = max(
+            0.0, min(100.0, float(settings.secam_crosstalk))
+        ) / 100.0
+        detail_tau = 0.7e-6
+        detail_a = math.exp(-1.0 / (detail_tau * self.fs))
+        self._detail_b = np.asarray([1.0 - detail_a], dtype=np.float64)
+        self._detail_a = np.asarray([1.0, -detail_a], dtype=np.float64)
         # Precomputed 720-pixel resampling of the native active line.
         n = self.geom.active_n
         x = np.linspace(0.0, n - 1.0, 720, dtype=np.float64)
@@ -304,6 +311,8 @@ class VideoDecoder:
         self._cs_signal = None
         self._flare_b_gpu = None
         self._flare_a_gpu = None
+        self._detail_b_gpu = None
+        self._detail_a_gpu = None
         if self.use_gpu:
             try:
                 from cupyx.scipy import signal as cs_signal
@@ -313,6 +322,8 @@ class VideoDecoder:
                 self._secam_mask_gpu = self._cp.asarray(self.secam_mask)
                 self._flare_b_gpu = self._cp.asarray(self._flare_b)
                 self._flare_a_gpu = self._cp.asarray(self._flare_a)
+                self._detail_b_gpu = self._cp.asarray(self._detail_b)
+                self._detail_a_gpu = self._cp.asarray(self._detail_a)
             except Exception:
                 self.use_gpu = False
                 self._cp = None
@@ -421,10 +432,26 @@ class VideoDecoder:
         end_time = self.time_offset + float(end_sample) / self.fs
         out: List[Tuple[int, np.ndarray]] = []
         guard = 0
-        while self.next_field / self.field_rate < end_time - 1e-9 and guard < 1000000:
-            guard += 1
-            out.append((self.next_field, self._decode_field(self.next_field)))
-            self.next_field += 1
+        while (
+            self.next_field / self.field_rate < end_time - 1e-9
+            and guard < 1000000
+        ):
+            ready: List[int] = []
+            while (
+                len(ready) < 4
+                and self.next_field / self.field_rate < end_time - 1e-9
+            ):
+                ready.append(self.next_field)
+                self.next_field += 1
+                guard += 1
+            if not ready:
+                break
+            if self.use_gpu_fields:
+                frames = self._decode_fields_gpu(ready)
+                out.extend(zip(ready, frames))
+            else:
+                for field_idx in ready:
+                    out.append((field_idx, self._decode_field(field_idx)))
         self._trim()
         return out
 
@@ -436,14 +463,27 @@ class VideoDecoder:
         guard = 0
         while guard < 100000:
             guard += 1
-            field_start = self.next_field / self.field_rate
-            field_end_sample = int(
-                math.floor((field_start + self.rx_std.field_time - self.time_offset) * self.fs)
-            )
-            if field_end_sample > buf_end:
+            ready: List[int] = []
+            while len(ready) < 4:
+                field_start = self.next_field / self.field_rate
+                field_end_sample = int(
+                    math.floor(
+                        (field_start + self.rx_std.field_time - self.time_offset)
+                        * self.fs
+                    )
+                )
+                if field_end_sample > buf_end:
+                    break
+                ready.append(self.next_field)
+                self.next_field += 1
+            if not ready:
                 break
-            out.append((self.next_field, self._decode_field(self.next_field)))
-            self.next_field += 1
+            if self.use_gpu_fields:
+                frames = self._decode_fields_gpu(ready)
+                out.extend(zip(ready, frames))
+            else:
+                for field_idx in ready:
+                    out.append((field_idx, self._decode_field(field_idx)))
         self._trim()
         return out
 
@@ -531,6 +571,10 @@ class VideoDecoder:
 
         if color.is_secam:
             u, v = self._decode_secam(c, t_active, global_lines)
+            if self.secam_crosstalk > 0.0:
+                u, v, y = self._apply_secam_crosstalk_cpu(
+                    u, v, y, field_idx
+                )
         else:
             u, v = self._decode_pal_ntsc(c, full_seg, t_active, global_lines, scale)
 
@@ -576,49 +620,61 @@ class VideoDecoder:
         return np.repeat(rgb8, 2, axis=0)
 
     def _decode_field_gpu(self, field_idx: int) -> np.ndarray:
+        return self._decode_fields_gpu([field_idx])[0]
+
+    def _decode_fields_gpu(self, field_indices):
         cp = self._cp
         g = self.geom
         std = self.rx_std
         color = self.rx_color
         L = std.field_active_lines
         n = g.active_n
-        odd = (field_idx & 1) != 0
-        line_offset = 0.5 if odd else 0.0
-        field_start = field_idx / self.field_rate
-        global_base = field_idx * (std.lines / 2.0)
-
-        rng = np.random.default_rng(self.settings.seed + field_idx * 7919)
         sync_jitter = max(0.0, float(self.settings.sync_jitter)) / 100.0
         noise_jitter = max(0.0, (25.0 - self.settings.snr_db) / 25.0)
         jitter_frac = sync_jitter * 0.008 + noise_jitter * 0.004
         if self.vhs is not None:
             jitter_frac += self.vhs.jitter_line_frac
         jitter_sigma = jitter_frac * std.line_time * self.fs
-        jitter = (
-            rng.normal(0.0, jitter_sigma, size=L)
-            if jitter_sigma > 1e-9
-            else np.zeros(L)
-        )
-        wow_time = 0.0
-        if self.vhs is not None:
-            wow_time = (
-                self.vhs.wow_line_frac
-                * std.line_time
-                * math.sin(2.0 * math.pi * 0.65 * field_idx / self.field_rate + 0.6)
-            )
         lines = np.arange(L, dtype=np.float64)
-        line_times = (
-            field_start
-            + (std.vblank_lines + line_offset + lines) * std.line_time
-            + wow_time
-            + jitter / self.fs
-        )
-        line_starts = np.rint(
-            (line_times - self.time_offset) * self.fs
-        ).astype(np.int64)
-        global_lines = (
-            global_base + std.vblank_lines + line_offset + lines
-        )
+        line_times_parts = []
+        line_starts_parts = []
+        global_lines_parts = []
+        for field_idx in field_indices:
+            odd = (field_idx & 1) != 0
+            line_offset = 0.5 if odd else 0.0
+            field_start = field_idx / self.field_rate
+            global_base = field_idx * (std.lines / 2.0)
+            rng = np.random.default_rng(self.settings.seed + field_idx * 7919)
+            jitter = (
+                rng.normal(0.0, jitter_sigma, size=L)
+                if jitter_sigma > 1e-9
+                else np.zeros(L)
+            )
+            wow_time = 0.0
+            if self.vhs is not None:
+                wow_time = (
+                    self.vhs.wow_line_frac
+                    * std.line_time
+                    * math.sin(
+                        2.0 * math.pi * 0.65 * field_idx / self.field_rate + 0.6
+                    )
+                )
+            t_line = (
+                field_start
+                + (std.vblank_lines + line_offset + lines) * std.line_time
+                + wow_time
+                + jitter / self.fs
+            )
+            line_times_parts.append(t_line)
+            line_starts_parts.append(
+                np.rint((t_line - self.time_offset) * self.fs).astype(np.int64)
+            )
+            global_lines_parts.append(
+                global_base + std.vblank_lines + line_offset + lines
+            )
+        line_times = np.concatenate(line_times_parts)
+        line_starts = np.concatenate(line_starts_parts)
+        global_lines = np.concatenate(global_lines_parts)
 
         seg_idx = cp.asarray(line_starts)[:, None] + self._gpu_seg_range[None, :]
         full_seg = _take_or_blank_gpu(
@@ -659,6 +715,10 @@ class VideoDecoder:
 
         if color.is_secam:
             u, v = self._decode_secam_field_gpu(c, t_active, global_lines)
+            if self.secam_crosstalk > 0.0:
+                u, v, y = self._apply_secam_crosstalk_gpu(
+                    u, v, y, field_indices
+                )
         else:
             u, v = self._decode_pal_ntsc_field_gpu(
                 c, full_seg, t_active, global_lines, scale, line_times
@@ -692,8 +752,15 @@ class VideoDecoder:
         rgb = cp.stack([r, gg, b], axis=2)
         cp.clip(rgb, 0.0, 1.0, out=rgb)
         rgb8 = (rgb * cp.float32(255.0) + cp.float32(0.5)).astype(cp.uint8)
-        out = cp.repeat(rgb8, 2, axis=0)
-        return cp.asnumpy(out)
+        doubled = [
+            cp.repeat(rgb8[i * L:(i + 1) * L], 2, axis=0)
+            for i in range(len(field_indices))
+        ]
+        data = cp.asnumpy(cp.concatenate(doubled, axis=0))
+        return [
+            data[i * 2 * L:(i + 1) * 2 * L]
+            for i in range(len(field_indices))
+        ]
 
     def _resample_720_gpu(self, a):
         cp = self._cp
@@ -1109,9 +1176,13 @@ class VideoDecoder:
             return u, v
         u_lag = signal.lfilter(self._flare_b, self._flare_a, u, axis=1)
         v_lag = signal.lfilter(self._flare_b, self._flare_a, v, axis=1)
+        du = u - u_lag
+        dv = v - v_lag
+        angle = 0.45 * amount
+        ca, sa = math.cos(angle), math.sin(angle)
         return (
-            (u + amount * (u - u_lag)).astype(np.float32),
-            (v + amount * (v - v_lag)).astype(np.float32),
+            (u + amount * (ca * du - sa * dv)).astype(np.float32),
+            (v + amount * (sa * du + ca * dv)).astype(np.float32),
         )
 
     def _apply_secam_flare_gpu(self, u, v):
@@ -1125,10 +1196,70 @@ class VideoDecoder:
         v_lag = self._cs_signal.lfilter(
             self._flare_b_gpu, self._flare_a_gpu, v, axis=1
         )
+        du = u - u_lag
+        dv = v - v_lag
+        angle = 0.45 * amount
+        ca, sa = math.cos(angle), math.sin(angle)
         scale = cp.float32(amount)
         return (
-            (u + scale * (u - u_lag)).astype(cp.float32),
-            (v + scale * (v - v_lag)).astype(cp.float32),
+            (u + scale * (ca * du - sa * dv)).astype(cp.float32),
+            (v + scale * (sa * du + ca * dv)).astype(cp.float32),
+        )
+
+    def _secam_line_gain(self, field_idx: int) -> np.ndarray:
+        rng = np.random.default_rng(
+            self.settings.seed + field_idx * 104729 + 17
+        )
+        length = self.rx_std.field_active_lines
+        return (0.25 + 1.35 * rng.random(length)).astype(np.float32)
+
+    def _apply_secam_crosstalk_cpu(self, u, v, y, field_idx: int):
+        amount = self.secam_crosstalk
+        if amount <= 0.0:
+            return u, v, y
+        y_lag = signal.lfilter(self._detail_b, self._detail_a, y, axis=1)
+        hp_y = y - y_lag
+        u_lag = signal.lfilter(self._detail_b, self._detail_a, u, axis=1)
+        v_lag = signal.lfilter(self._detail_b, self._detail_a, v, axis=1)
+        hp_c = (u - u_lag) + (v - v_lag)
+        gain = self._secam_line_gain(field_idx)[:, None]
+        cmag = np.abs(u) + np.abs(v)
+        gate = 0.25 + 0.75 / (1.0 + 3.0 * cmag)
+        amp = amount * 0.65
+        u = u + amp * gain * hp_y * gate * 0.90
+        v = v + amp * gain * hp_y * gate * 0.55
+        y = np.clip(y + amp * 0.10 * gain * hp_c, 0.0, 1.0)
+        return u.astype(np.float32), v.astype(np.float32), y.astype(np.float32)
+
+    def _apply_secam_crosstalk_gpu(self, u, v, y, field_indices):
+        amount = self.secam_crosstalk
+        if amount <= 0.0:
+            return u, v, y
+        cp = self._cp
+        cs = self._cs_signal
+        y_lag = cs.lfilter(self._detail_b_gpu, self._detail_a_gpu, y, axis=1)
+        hp_y = y - y_lag
+        u_lag = cs.lfilter(self._detail_b_gpu, self._detail_a_gpu, u, axis=1)
+        v_lag = cs.lfilter(self._detail_b_gpu, self._detail_a_gpu, v, axis=1)
+        hp_c = (u - u_lag) + (v - v_lag)
+        gain_np = np.concatenate(
+            [self._secam_line_gain(idx) for idx in field_indices]
+        )
+        gain = cp.asarray(gain_np, dtype=cp.float32)[:, None]
+        cmag = cp.abs(u) + cp.abs(v)
+        gate = 0.25 + 0.75 / (1.0 + 3.0 * cmag)
+        amp = cp.float32(amount * 0.65)
+        u = u + amp * gain * hp_y * gate * cp.float32(0.90)
+        v = v + amp * gain * hp_y * gate * cp.float32(0.55)
+        y = cp.clip(
+            y + amp * cp.float32(0.10) * gain * hp_c,
+            0.0,
+            1.0,
+        )
+        return (
+            u.astype(cp.float32),
+            v.astype(cp.float32),
+            y.astype(cp.float32),
         )
 
     def _decode_secam(

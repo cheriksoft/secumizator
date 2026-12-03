@@ -1,4 +1,4 @@
-"""Secumizator GUI and command-line entry point."""
+﻿"""Secumizator GUI and command-line entry point."""
 from __future__ import annotations
 
 import argparse
@@ -504,6 +504,13 @@ class MainWindow(QMainWindow):
             "Цветные шлейфы и перерегулирование на вертикальных переходах "
             "SECAM. 0 — выключено, больше — заметнее факелы."
         )
+        self.s_secam_crosstalk = LabeledSlider(
+            "СЕКАМ Y/C-помехи (детали)", 0, 100, 40, "%", decimals=0
+        )
+        self.s_secam_crosstalk.setToolTip(
+            "Перекрёстные помехи яркость↔цветность: ложные цветные штрихи "
+            "на мелких деталях, ореолы и мерцание на малоконтрастных участках."
+        )
         for s in (
             self.s_distance,
             self.s_noise,
@@ -515,6 +522,7 @@ class MainWindow(QMainWindow):
             self.s_offset,
             self.s_jitter,
             self.s_secam_flare,
+            self.s_secam_crosstalk,
         ):
             dl.addWidget(s)
 
@@ -751,6 +759,7 @@ class MainWindow(QMainWindow):
             self.s_offset,
             self.s_jitter,
             self.s_secam_flare,
+            self.s_secam_crosstalk,
             self.s_overload,
             self.s_vhs_noise,
         ):
@@ -766,6 +775,7 @@ class MainWindow(QMainWindow):
             self.s_offset,
             self.s_jitter,
             self.s_secam_flare,
+            self.s_secam_crosstalk,
             self.s_overload,
             self.s_vhs_noise,
         ):
@@ -821,6 +831,7 @@ class MainWindow(QMainWindow):
             self.s_offset,
             self.s_jitter,
             self.s_secam_flare,
+            self.s_secam_crosstalk,
             self.s_overload,
             self.s_vhs_noise,
         ):
@@ -1010,6 +1021,7 @@ class MainWindow(QMainWindow):
         self.s_offset.set_value(0)
         self.s_jitter.set_value(0)
         self.s_secam_flare.set_value(30)
+        self.s_secam_crosstalk.set_value(40)
         self.s_overload.set_value(0)
         self.s_vhs_noise.set_value(25)
         self.vhs_mode_combo.setCurrentIndex(0)
@@ -1035,6 +1047,7 @@ class MainWindow(QMainWindow):
             sync_jitter=self.s_jitter.value(),
             freq_offset_khz=self.s_offset.value(),
             secam_flare=self.s_secam_flare.value(),
+            secam_crosstalk=self.s_secam_crosstalk.value(),
             overload=self.s_overload.value(),
             vhs_mode=self.vhs_mode_combo.currentData() or "off",
             vhs_noise=self.s_vhs_noise.value(),
@@ -1296,6 +1309,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--freq-offset", type=float, default=0.0, help="сдвиг декодера, кГц")
     p.add_argument("--secam-flare", type=float, default=30.0,
                    help="цветовые СЕКАМ-факелы на переходах, 0..100")
+    p.add_argument("--secam-crosstalk", type=float, default=40.0,
+                   help="СЕКАМ Y/C-перекрёстные помехи, 0..100")
     p.add_argument("--overload", type=float, default=0.0, help="перегрузка/нелинейность, 0..100")
     p.add_argument("--vhs", choices=("off", "sp", "lp", "ep", "svhs"), default="off",
                    help="имитация VHS: off/sp/lp/ep/svhs")
@@ -1336,6 +1351,7 @@ def _settings_from_args(args) -> RenderSettings:
         sync_jitter=args.sync_jitter,
         freq_offset_khz=args.freq_offset,
         secam_flare=args.secam_flare,
+        secam_crosstalk=args.secam_crosstalk,
         overload=args.overload,
         vhs_mode=args.vhs,
         vhs_noise=args.vhs_noise,
