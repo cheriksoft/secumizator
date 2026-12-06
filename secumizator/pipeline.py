@@ -37,6 +37,7 @@ from .rf import (
     VSBFilter,
     make_video_envelope,
     make_video_envelope_gpu,
+    process_am_radio,
 )
 from .settings import RenderSettings
 from .standards import tx_sample_rate
@@ -384,6 +385,25 @@ def _queued_iq(
         yield parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
+class _FrameCallbackWriter:
+    """Small encoder-compatible sink for live preview frames."""
+
+    def __init__(self, callback: Callable[[np.ndarray], None]):
+        self.callback = callback
+        self.closed = False
+
+    def write(self, frame: np.ndarray) -> None:
+        if not self.closed:
+            self.callback(frame)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.closed = True
+        return False
+
+
 def _source_frame_for_time(
     frames: Sequence[np.ndarray],
     frame_index0: int,
@@ -405,7 +425,7 @@ def _source_field_mode(settings: RenderSettings, tx_std) -> bool:
     expensive motion interpolator for ordinary film/video while preserving
     50p/60p temporal states.
     """
-    return settings.source_fps > (tx_std.fps + 1.0)
+    return tx_std.interlaced and settings.source_fps > (tx_std.fps + 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +443,7 @@ def _transmit(
     tx_std = settings.tx_std_obj
     tx_color = settings.tx_color_obj
     fs = tx_sample_rate(tx_std, tx_color)
-    width, height = 720, tx_std.active_lines
+    width, height = tx_std.display_width, tx_std.active_lines
     n_est = max(1, int(round(settings.duration * tx_std.fps)))
 
     log(
@@ -433,12 +453,14 @@ def _transmit(
     )
 
     audio = None
-    if settings.has_audio:
+    if settings.has_audio and tx_std.has_sound:
         audio = read_audio(settings.input_path, AUDIO_RATE)
         if audio is None:
             log("Звуковая дорожка не декодирована — передача без звука.")
         else:
             log(f"Звук: {audio.size/AUDIO_RATE:.2f} с, несущая +{tx_std.sound_offset_mhz:g} МГц")
+    elif not tx_std.has_sound:
+        log("Этот исторический формат передаётся без звуковой несущей.")
 
     comp_gen = CompositeGenerator(
         tx_std,
@@ -452,8 +474,17 @@ def _transmit(
         tx_std,
         fs,
         audio,
-        has_audio=bool(settings.has_audio and audio is not None),
+        has_audio=bool(
+            settings.has_audio
+            and tx_std.has_sound
+            and tx_std.sound_in_iq
+            and audio is not None
+        ),
         use_gpu=settings.use_cuda and gpu.available(),
+        modulation=tx_std.sound_modulation,
+        amplitude=tx_std.sound_amplitude,
+        am_depth=tx_std.am_depth,
+        sound_bandwidth_khz=tx_std.sound_bandwidth_khz,
     )
     channel = ChannelSimulator(settings, fs, use_gpu=settings.use_cuda and gpu.available())
     scale = _iq_scale(settings.iq_bits)
@@ -470,8 +501,15 @@ def _transmit(
         "tx_standard": tx_std.key,
         "tx_color": tx_color.system.value,
         "lines": tx_std.lines,
-        "has_audio": bool(settings.has_audio and audio is not None),
+        "has_audio": bool(
+            settings.has_audio and tx_std.has_sound and audio is not None
+        ),
         "sound_offset_mhz": tx_std.sound_offset_mhz,
+        "sound_modulation": tx_std.sound_modulation,
+        "sound_in_iq": bool(tx_std.sound_in_iq),
+        "sound_bandwidth_khz": float(tx_std.sound_bandwidth_khz),
+        "sound_amplitude": float(tx_std.sound_amplitude),
+        "am_depth": float(tx_std.am_depth),
         "sample_format": "interleaved_iq",
         "streamed": sink is not None,
     }
@@ -496,6 +534,8 @@ def _transmit(
     )
     source_iter = iter(reader)
     last_pair = None
+    if tx_std.has_sound and not tx_std.sound_in_iq:
+        log("Звук этого формата передаётся отдельным AM-радиоканалом.")
     audio_executor = (
         ThreadPoolExecutor(max_workers=1) if audio_carrier.has_audio else None
     )
@@ -637,7 +677,10 @@ def _receive(
     cancel: threading.Event,
     source: Optional[Iterable[np.ndarray]] = None,
     total_hint: Optional[int] = None,
+    frame_sink: Optional[Callable[[np.ndarray], None]] = None,
+    audio_sink: Optional[Callable[[np.ndarray, int], None]] = None,
 ) -> Tuple[Path, Path, str, int]:
+    live = frame_sink is not None
     fs = int(meta["sample_rate"])
     bits = int(meta["iq_bits"])
     scale = float(meta["scale"])
@@ -669,13 +712,41 @@ def _receive(
     audio_dec: Optional[AudioDecoder] = None
     audio_raw_path = temp_dir / "audio.f32"
     audio_fh = None
-    has_iq_audio = bool(meta.get("has_audio", False))
+    has_audio = bool(meta.get("has_audio", False))
+    sound_in_iq = bool(meta.get("sound_in_iq", True))
+    has_iq_audio = has_audio and sound_in_iq
+    radio_audio = None
+    radio_rate = AUDIO_RATE
+    radio_pos = 0
     if settings.distort_audio and has_iq_audio:
-        audio_dec = AudioDecoder(settings, fs)
+        audio_dec = AudioDecoder(
+            settings,
+            fs,
+            modulation=str(meta.get("sound_modulation", "fm")),
+            sound_amplitude=float(meta.get("sound_amplitude", 0.085)),
+            am_depth=float(meta.get("am_depth", 0.8)),
+            sound_bandwidth_khz=float(meta.get("sound_bandwidth_khz", 15.0)),
+        )
         if vhs_profile is not None:
             vhs_audio = VHSAudioStage(vhs_profile, audio_dec.fs_dec)
-        audio_fh = open(audio_raw_path, "wb", buffering=1024 * 1024)
-    elif not settings.distort_audio and settings.has_audio:
+        if audio_sink is None:
+            audio_fh = open(audio_raw_path, "wb", buffering=1024 * 1024)
+    elif settings.distort_audio and has_audio and not sound_in_iq:
+        raw = read_audio(settings.input_path, AUDIO_RATE)
+        if raw is not None and raw.size:
+            radio_audio = process_am_radio(
+                raw,
+                AUDIO_RATE,
+                bandwidth_khz=float(meta.get("sound_bandwidth_khz", 9.0)),
+                depth=float(meta.get("am_depth", 0.8)),
+            )
+            if audio_sink is None:
+                audio_fh = open(audio_raw_path, "wb", buffering=1024 * 1024)
+                audio_fh.write(radio_audio.astype("<f4").tobytes())
+            log("Звук: отдельный AM-радиоканал, 9 кГц.")
+        else:
+            log("Звуковая дорожка отсутствует.")
+    elif not settings.distort_audio and (has_iq_audio or has_audio):
         log("Звук будет взят из исходника без эфирных искажений.")
     else:
         log("Звуковая дорожка отсутствует.")
@@ -687,8 +758,11 @@ def _receive(
         audio = audio_dec.process(iq_shift, start_sample)
         if vhs_audio is not None and audio.size:
             audio = vhs_audio.process(audio)
-        if audio.size and audio_fh is not None:
-            audio_fh.write(audio.astype("<f4").tobytes())
+        if audio.size:
+            if audio_sink is not None:
+                audio_sink(audio, int(round(audio_dec.fs_dec)))
+            elif audio_fh is not None:
+                audio_fh.write(audio.astype("<f4").tobytes())
 
     video_path = temp_dir / "video.mp4"
     chunk_samples = max(4096, int(fs * 0.20))
@@ -698,8 +772,9 @@ def _receive(
     processed = 0
     written_frames = 0
     iq_path = temp_dir / "iq.i16" if bits == 16 else temp_dir / "iq.i8"
-    use_nvenc = nvenc_available()
-    log(f"Кодек промежуточного видео: {'NVENC' if use_nvenc else 'libx264'}")
+    use_nvenc = nvenc_available() if not live else False
+    if not live:
+        log(f"Кодек промежуточного видео: {'NVENC' if use_nvenc else 'libx264'}")
 
     def chunk_source():
         if source is not None:
@@ -712,14 +787,19 @@ def _receive(
                     break
                 yield iq
 
-    try:
-        with RawVideoEncoder(
+    if live:
+        encoder_ctx = _FrameCallbackWriter(frame_sink)
+    else:
+        encoder_ctx = RawVideoEncoder(
             video_path,
             out_w,
             out_h,
             settings.output_fps,
             use_nvenc=use_nvenc,
-        ) as encoder:
+            sar=settings.output_sar,
+        )
+    try:
+        with encoder_ctx as encoder:
             for iq in chunk_source():
                 if cancel.is_set():
                     raise OperationCancelled()
@@ -740,6 +820,13 @@ def _receive(
                 while len(audio_futures) > 1:
                     audio_futures.pop(0).result()
                 processed += iq.size
+                if radio_audio is not None and audio_sink is not None:
+                    audio_end = int(processed / fs * radio_rate)
+                    if audio_end > radio_pos:
+                        audio_sink(
+                            radio_audio[radio_pos:audio_end], radio_rate
+                        )
+                        radio_pos = audio_end
                 pct = rx_base + int(
                     (95 - rx_base) * processed / max(1, total_expected)
                 )
@@ -760,13 +847,18 @@ def _receive(
     if written_frames == 0:
         raise RuntimeError("Приёмник не смог декодировать ни одного поля.")
 
+    if live:
+        return video_path, audio_raw_path, "none", 0
+
     # Mux audio and video.
     audio_mode = "none"
     audio_rate = 0
-    if audio_dec is not None and audio_fh is not None and audio_raw_path.stat().st_size > 0:
+    if audio_fh is not None and audio_raw_path.stat().st_size > 0:
         audio_mode = "raw"
-        audio_rate = int(round(audio_dec.fs_dec))
-    elif settings.has_audio and not settings.distort_audio:
+        audio_rate = (
+            int(round(audio_dec.fs_dec)) if audio_dec is not None else radio_rate
+        )
+    elif has_audio and not settings.distort_audio:
         audio_mode = "source"
     return video_path, audio_raw_path, audio_mode, audio_rate
 
@@ -779,8 +871,15 @@ def render(
     progress_cb: Optional[Callable[[int, str], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    frame_sink: Optional[Callable[[np.ndarray], None]] = None,
+    audio_sink: Optional[Callable[[np.ndarray, int], None]] = None,
 ) -> str:
-    """Run the complete transmit → IQ → receive → MP4 pipeline."""
+    """Run the complete transmit → IQ → receive pipeline.
+
+    With ``frame_sink``/``audio_sink`` the decoded output is delivered live and
+    no MP4 file is written.  Without sinks the normal MP4 render is unchanged.
+    """
+    live = frame_sink is not None
     progress = progress_cb or (lambda pct, text: None)
     log = log_cb or (lambda text: None)
     cancel = cancel_event or threading.Event()
@@ -793,15 +892,17 @@ def render(
 
     if settings.duration <= 0 or settings.source_width == 0:
         _ensure_probe(settings)
-    settings.validate()
+    settings.validate(require_output=not live)
 
-    output = _normalise_output_path(settings.output_path)
-    if output == Path(settings.input_path).resolve():
-        raise ValueError("Выходной файл не должен совпадать с исходным.")
-    temp_root = TEMP_DIR.resolve()
-    if output == temp_root or temp_root in output.parents:
-        raise ValueError("Выходной файл не должен находиться в папке temp.")
-    output.parent.mkdir(parents=True, exist_ok=True)
+    output = None
+    if not live:
+        output = _normalise_output_path(settings.output_path)
+        if output == Path(settings.input_path).resolve():
+            raise ValueError("Выходной файл не должен совпадать с исходным.")
+        temp_root = TEMP_DIR.resolve()
+        if output == temp_root or temp_root in output.parents:
+            raise ValueError("Выходной файл не должен находиться в папке temp.")
+        output.parent.mkdir(parents=True, exist_ok=True)
 
     prepare_temp_dir()
     progress(1, "Подготовка")
@@ -874,6 +975,8 @@ def render(
                 cancel,
                 source=_queued_iq(frame_queue, chunk_samples, cancel, abort),
                 total_hint=total_hint,
+                frame_sink=frame_sink,
+                audio_sink=audio_sink,
             )
         except BaseException as exc:
             receive_error = exc
@@ -888,6 +991,9 @@ def render(
         assert result is not None
         video_path, audio_raw_path, audio_mode, audio_rate = result
         log(f"Тракт передатчика готов за {time.time() - start_time:.1f} с")
+        if live:
+            progress(100, "Готово")
+            return ""
         progress(96, "Сборка итогового файла")
         final_tmp = temp_dir / f"final{output.suffix.lower()}"
         mux_final(
@@ -924,7 +1030,7 @@ def preview_frame(
     rx_std = settings.rx_std_obj
     rx_color = settings.rx_color_obj
     fs = tx_sample_rate(tx_std, tx_color)
-    width, height = 720, tx_std.active_lines
+    width, height = tx_std.display_width, tx_std.active_lines
 
     t = float(settings.preview_time if time_s is None else time_s)
     t = max(0.0, min(t, max(0.0, settings.duration - 0.02)))

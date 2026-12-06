@@ -447,6 +447,7 @@ class RawVideoEncoder:
         fps: float,
         crf: int = 18,
         use_nvenc: bool = False,
+        sar: Optional[str] = None,
     ):
         if not FFMPEG:
             raise RuntimeError("ffmpeg не найден.")
@@ -456,7 +457,7 @@ class RawVideoEncoder:
         self.use_nvenc = bool(use_nvenc)
         self._err = _stderr_file()
         fps_arg = format_rate(fps)
-        sar = "16/15" if self.height == 576 else "8/9"
+        sar = sar or ("16/15" if self.height == 576 else "8/9")
         if self.use_nvenc:
             video_codec = [
                 "-c:v", "h264_nvenc",

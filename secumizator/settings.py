@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict
 
@@ -70,12 +71,12 @@ class RenderSettings:
     # ------------------------------------------------------------------
     # Validation / convenience
     # ------------------------------------------------------------------
-    def validate(self) -> None:
+    def validate(self, require_output: bool = True) -> None:
         if not self.input_path:
             raise ValueError("Не выбран входной видеофайл.")
         if not Path(self.input_path).is_file():
             raise ValueError(f"Входной файл не найден: {self.input_path}")
-        if not self.output_path:
+        if require_output and not self.output_path:
             raise ValueError("Не выбран выходной файл.")
         if self.iq_bits not in (8, 16):
             raise ValueError("Разрядность IQ должна быть 8 или 16 бит.")
@@ -139,15 +140,35 @@ class RenderSettings:
 
     @property
     def output_fps(self) -> float:
-        return 50.0 if self.rx_std_obj.lines == 625 else 60000.0 / 1001.0
+        return float(self.rx_std_obj.output_fps)
 
     @property
     def output_size(self) -> tuple[int, int]:
-        return (720, 576) if self.rx_std_obj.lines == 625 else (720, 480)
+        std = self.rx_std_obj
+        return (int(std.display_width), int(std.active_lines))
+
+    @property
+    def output_sar(self) -> str:
+        std = self.rx_std_obj
+        width, height = self.output_size
+        aspect = Fraction(std.aspect_ratio).limit_denominator(100)
+        sar = (aspect * height / width).limit_denominator(1000)
+        return f"{sar.numerator}/{sar.denominator}"
 
     @property
     def output_fps_arg(self) -> str:
-        return "50" if self.rx_std_obj.lines == 625 else "60000/1001"
+        fps = self.output_fps
+        for value, text in (
+            (60000.0 / 1001.0, "60000/1001"),
+            (30000.0 / 1001.0, "30000/1001"),
+            (12.5, "25/2"),
+            (25.0, "25"),
+            (50.0, "50"),
+            (60.0, "60"),
+        ):
+            if abs(fps - value) < 0.01:
+                return text
+        return f"{fps:.6f}".rstrip("0").rstrip(".")
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)

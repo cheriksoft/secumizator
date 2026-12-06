@@ -48,8 +48,11 @@ class FrameGeometry:
         return int(self.f1_src.size)
 
 
-def make_geometry(std: BroadcastStandard, fs: int) -> FrameGeometry:
+def make_geometry(
+    std: BroadcastStandard, fs: int, width: int = 720
+) -> FrameGeometry:
     fs = int(fs)
+    width = int(width)
     tline = std.line_time
     frame_samples = int(round(std.frame_time * fs))
     starts = np.round(np.arange(std.lines, dtype=np.float64) * tline * fs).astype(np.int64)
@@ -79,13 +82,19 @@ def make_geometry(std: BroadcastStandard, fs: int) -> FrameGeometry:
     bp_blank_end = max(bp_blank_start + 4, sync_n + backporch_n - 4)
 
     f1_start = std.vblank_lines
-    f2_start = int(math.floor(std.lines / 2.0 + std.vblank_lines + 0.5))
-    f1_src = np.arange(0, std.active_lines, 2, dtype=np.int64)
-    f2_src = np.arange(1, std.active_lines, 2, dtype=np.int64)
+    if std.interlaced:
+        f2_start = int(math.floor(std.lines / 2.0 + std.vblank_lines + 0.5))
+        f1_src = np.arange(0, std.active_lines, 2, dtype=np.int64)
+        f2_src = np.arange(1, std.active_lines, 2, dtype=np.int64)
+    else:
+        # Progressive services have one complete picture per frame.
+        f2_start = std.vblank_lines
+        f1_src = np.arange(0, std.active_lines, dtype=np.int64)
+        f2_src = np.empty(0, dtype=np.int64)
 
-    x = np.linspace(0.0, 719.0, active_n, dtype=np.float64)
-    x0 = np.clip(np.floor(x).astype(np.int64), 0, 719)
-    x1 = np.clip(x0 + 1, 0, 719)
+    x = np.linspace(0.0, float(width - 1), active_n, dtype=np.float64)
+    x0 = np.clip(np.floor(x).astype(np.int64), 0, width - 1)
+    x1 = np.clip(x0 + 1, 0, width - 1)
     xfrac = (x - x0).astype(np.float32)
 
     return FrameGeometry(
@@ -131,13 +140,17 @@ class CompositeGenerator:
         self.std = std
         self.color = color
         self.fs = int(fs)
+        self.width = int(std.display_width)
         self.crosstalk = max(0.0, min(100.0, float(crosstalk))) / 100.0
         detail_tau = 0.7e-6
         detail_a = math.exp(-1.0 / (detail_tau * self.fs))
         self._detail_b = np.asarray([1.0 - detail_a], dtype=np.float64)
         self._detail_a = np.asarray([1.0, -detail_a], dtype=np.float64)
-        self.geom = make_geometry(std, fs)
-        self.burst_n = int(round(std.burst_cycles / self.color.fsc * fs))
+        self.geom = make_geometry(std, fs, self.width)
+        if self.color.fsc > 0.0:
+            self.burst_n = int(round(std.burst_cycles / self.color.fsc * fs))
+        else:
+            self.burst_n = 0
         self.geom.burst_n = self.burst_n
         # Recompute the AGC window now that we know the burst length.
         g = self.geom
@@ -370,6 +383,8 @@ class CompositeGenerator:
             chroma = cp.float32(SECAM_AMP) * cp.cos(phase).astype(cp.float32)
             chroma *= gp["gate"][None, :]
             values = (active + chroma[valid]).astype(cp.float32)
+        elif color.system is ColorSystem.MONO:
+            values = active.astype(cp.float32)
         else:
             a0 = gp["active_a0"][:, None]
             t_abs = t_frame + (
@@ -387,6 +402,10 @@ class CompositeGenerator:
         comp[idx.ravel()] = values.ravel()
 
         # Back-porch colour burst / SECAM identification.
+        if self.burst_n <= 0:
+            comp[gp["vsync_mask"]] = SYNC_LEVEL
+            cp.clip(comp, -0.05, 1.35, out=comp)
+            return comp
         burst_odd = gp["burst_line_odd"] ^ int(base_odd)
         b0 = gp["burst_b0"][:, None]
         tb = t_frame + (
@@ -453,17 +472,20 @@ class CompositeGenerator:
         g = self.geom
         std = self.std
         fs = self.fs
-        if rgb.shape[0] != std.active_lines or rgb.shape[1] != 720:
+        if rgb.shape[0] != std.active_lines or rgb.shape[1] != self.width:
             raise ValueError(
-                f"Expected a {720}x{std.active_lines} source frame, got "
+                f"Expected a {self.width}x{std.active_lines} source frame, got "
                 f"{rgb.shape[1]}x{rgb.shape[0]}"
             )
         if rgb_second is None:
             rgb_second = rgb
-        elif rgb_second.shape[0] != std.active_lines or rgb_second.shape[1] != 720:
+        elif (
+            rgb_second.shape[0] != std.active_lines
+            or rgb_second.shape[1] != self.width
+        ):
             raise ValueError(
-                f"Expected a {720}x{std.active_lines} second field frame, got "
-                f"{rgb_second.shape[1]}x{rgb_second.shape[0]}"
+                f"Expected a {self.width}x{std.active_lines} second field frame, "
+                f"got {rgb_second.shape[1]}x{rgb_second.shape[0]}"
             )
 
         if self.use_gpu:
@@ -553,6 +575,8 @@ class CompositeGenerator:
                 chroma = SECAM_AMP * np.cos(phase).astype(np.float32)
                 chroma *= self._secam_gate
                 comp[a0:a1] = active + chroma
+            elif self.color.system is ColorSystem.MONO:
+                comp[a0:a1] = active
             else:
                 ph = self.omega * t_abs
                 v_sign = 1.0
@@ -565,6 +589,9 @@ class CompositeGenerator:
                 comp[a0:a1] = active + chroma.astype(np.float32)
 
         # Back-porch colour burst / SECAM identification.
+        if self.burst_n <= 0:
+            np.clip(comp, -0.05, 1.35, out=comp)
+            return comp
         for line in range(std.lines):
             s = int(g.line_starts[line])
             b0 = s + g.sync_n + g.burst_start

@@ -96,8 +96,12 @@ class VHSVideoStage:
             output="sos",
         )
         self.luma_zi = np.zeros((self.luma_sos.shape[0], 2), dtype=np.float64)
-
-        if tx_color.is_secam:
+        self.mono = tx_color.fsc <= 0.0
+        self.chroma_sos = None
+        self.chroma_zi = None
+        if self.mono:
+            pass
+        elif tx_color.is_secam:
             # SECAM is FM chroma with ±500 kHz deviation; a narrow PAL-style
             # bandpass would destroy it.  Keep the full SECAM chroma band.
             lo = max(0.4e6, tx_color.fsc - 0.95e6)
@@ -107,10 +111,13 @@ class VHSVideoStage:
             bw = profile.chroma_bw_hz
             lo = max(0.2e6, fsc - 0.5 * bw)
             hi = min(0.475 * self.fs, fsc + 0.5 * bw)
-        self.chroma_sos = signal.butter(
-            2, [lo, hi], btype="bandpass", fs=self.fs, output="sos"
-        )
-        self.chroma_zi = np.zeros((self.chroma_sos.shape[0], 2), dtype=np.float64)
+        if not self.mono:
+            self.chroma_sos = signal.butter(
+                2, [lo, hi], btype="bandpass", fs=self.fs, output="sos"
+            )
+            self.chroma_zi = np.zeros(
+                (self.chroma_sos.shape[0], 2), dtype=np.float64
+            )
         self.rng = np.random.default_rng(0x5EC0 + int(profile.mode != "off"))
 
     def process(self, comp_full: np.ndarray, comp_luma: np.ndarray):
@@ -118,19 +125,26 @@ class VHSVideoStage:
         luma, self.luma_zi = signal.sosfilt(
             self.luma_sos, comp_luma.astype(np.float64), zi=self.luma_zi
         )
-        chroma_raw = comp_full.astype(np.float64) - comp_luma.astype(np.float64)
-        chroma, self.chroma_zi = signal.sosfilt(
-            self.chroma_sos, chroma_raw, zi=self.chroma_zi
-        )
         noise = self.rng.normal(0.0, self.profile.noise_sigma, n)
-        chroma_noise = self.rng.normal(0.0, self.profile.noise_sigma * 0.35, n)
         luma_out = luma + noise
-        full_out = (
-            luma
-            + chroma * self.profile.saturation
-            + chroma_noise
-            + noise
-        )
+        if self.mono:
+            full_out = luma + noise
+        else:
+            chroma_raw = comp_full.astype(np.float64) - comp_luma.astype(
+                np.float64
+            )
+            chroma, self.chroma_zi = signal.sosfilt(
+                self.chroma_sos, chroma_raw, zi=self.chroma_zi
+            )
+            chroma_noise = self.rng.normal(
+                0.0, self.profile.noise_sigma * 0.35, n
+            )
+            full_out = (
+                luma
+                + chroma * self.profile.saturation
+                + chroma_noise
+                + noise
+            )
         return (
             full_out.astype(np.float32),
             luma_out.astype(np.float32),

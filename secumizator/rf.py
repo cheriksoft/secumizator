@@ -1,10 +1,11 @@
-"""RF/IF building blocks: VSB filtering, FM sound carrier and the channel."""
+"""RF/IF building blocks: VSB filtering, FM/AM sound and the channel."""
 from __future__ import annotations
 
 import math
 from typing import List, Optional, Tuple
 
 import numpy as np
+from scipy import signal as sp_signal
 
 from . import gpu
 from .settings import RenderSettings
@@ -115,6 +116,60 @@ class VSBFilter:
 # ---------------------------------------------------------------------------
 # FM sound carrier
 # ---------------------------------------------------------------------------
+def prepare_am_audio(
+    audio: np.ndarray,
+    bandwidth_khz: float,
+    rate: int = AUDIO_RATE,
+) -> np.ndarray:
+    """Band-limit and limit audio before AM modulation."""
+    x = np.asarray(audio, dtype=np.float64)
+    if x.size < 2:
+        return x.astype(np.float32)
+    cutoff = min(max(1000.0, float(bandwidth_khz) * 1e3), 0.45 * rate)
+    sos = sp_signal.butter(4, cutoff, btype="low", fs=rate, output="sos")
+    x = sp_signal.sosfilt(sos, x)
+    peak = float(np.percentile(np.abs(x), 99.9)) if x.size else 1.0
+    peak = max(peak, 0.05)
+    x *= min(4.0, 0.95 / peak)
+    x = np.tanh(x * 1.05)
+    return np.clip(x, -0.98, 0.98).astype(np.float32)
+
+
+def process_am_radio(
+    audio: np.ndarray,
+    rate: int = AUDIO_RATE,
+    bandwidth_khz: float = 9.0,
+    depth: float = 0.8,
+) -> np.ndarray:
+    """Simulate a medium/short-wave AM radio channel.
+
+    The model band-limits the source to the channel audio bandwidth, applies
+    AM with a residual carrier, adds a little receiver noise, then envelope
+    detects it.  It is a baseband equivalent of the separate AM radio service
+    used alongside mechanical television.
+    """
+    x = prepare_am_audio(audio, bandwidth_khz, rate)
+    if x.size < 2:
+        return x
+    n = x.size
+    t = np.arange(n, dtype=np.float64) / float(rate)
+    carrier_hz = min(0.35 * rate, 32000.0)
+    am = (1.0 + depth * x) * np.cos(2.0 * math.pi * carrier_hz * t)
+    rng = np.random.default_rng(0xA9)
+    am = am + rng.normal(0.0, 0.006, n)
+    env = np.abs(am)
+    env = env - 1.0
+    sos = sp_signal.butter(
+        4,
+        min(max(1000.0, bandwidth_khz * 1e3), 0.45 * rate),
+        btype="low",
+        fs=rate,
+        output="sos",
+    )
+    y = sp_signal.sosfilt(sos, env)
+    return np.clip(y / max(depth, 0.05), -0.98, 0.98).astype(np.float32)
+
+
 def preemphasize(audio: np.ndarray, rc_seconds: float, rate: int = AUDIO_RATE) -> np.ndarray:
     """Apply the transmitter's first-order pre-emphasis."""
     x = np.asarray(audio, dtype=np.float64)
@@ -135,7 +190,7 @@ def preemphasize(audio: np.ndarray, rc_seconds: float, rate: int = AUDIO_RATE) -
 
 
 class AudioCarrier:
-    """Generate the analytic FM sound carrier at the IQ sample rate."""
+    """Generate the analytic FM or AM sound carrier at the IQ sample rate."""
 
     def __init__(
         self,
@@ -145,6 +200,9 @@ class AudioCarrier:
         has_audio: bool = True,
         amplitude: float = 0.085,
         use_gpu: bool = False,
+        modulation: str = "fm",
+        am_depth: float = 0.8,
+        sound_bandwidth_khz: float = 15.0,
     ):
         self.std = std
         self.fs = int(fs)
@@ -153,8 +211,17 @@ class AudioCarrier:
         self.amplitude = amplitude if self.has_audio else 0.0
         self.f_sound = float(std.sound_offset_mhz) * 1e6
         self.deviation = float(std.sound_deviation_khz) * 1e3
+        self.modulation = str(modulation).lower()
+        self.am_depth = max(0.05, min(0.95, float(am_depth)))
         if self.has_audio:
-            self.audio = preemphasize(audio, std.preemphasis_us * 1e-6)
+            if self.modulation == "am":
+                self.audio = prepare_am_audio(
+                    audio, sound_bandwidth_khz
+                )
+            else:
+                self.audio = preemphasize(
+                    audio, std.preemphasis_us * 1e-6
+                )
             self._audio_t = np.arange(self.audio.size, dtype=np.float64)
             self._audio_f64 = self.audio.astype(np.float64)
         else:
@@ -207,17 +274,29 @@ class AudioCarrier:
             ):
                 valid = (idx >= 0.0) & (idx < audio_n - 1)
                 m = cp.where(valid, m, cp.float64(0.0))
-            cum = self._integral_gpu + cp.cumsum(m, dtype=cp.float64) / self.fs
-            if n:
-                self._integral_gpu = cum[-1]
             t_rel = cp.float64(self.n_generated / self.fs) + t_local
-            phase = (
-                2.0 * math.pi * self.f_sound * t_rel
-                + 2.0 * math.pi * self.deviation * cum
-                + self.phase0
-            )
-            carrier = cp.exp(1j * phase).astype(cp.complex64)
-            carrier *= self.amplitude
+            if self.modulation == "am":
+                env = cp.float32(1.0) + cp.float32(self.am_depth) * m.astype(
+                    cp.float32
+                )
+                phase = 2.0 * math.pi * self.f_sound * t_rel + self.phase0
+                carrier = cp.exp(1j * phase).astype(cp.complex64)
+                carrier *= env
+                carrier *= self.amplitude
+            else:
+                cum = (
+                    self._integral_gpu
+                    + cp.cumsum(m, dtype=cp.float64) / self.fs
+                )
+                if n:
+                    self._integral_gpu = cum[-1]
+                phase = (
+                    2.0 * math.pi * self.f_sound * t_rel
+                    + 2.0 * math.pi * self.deviation * cum
+                    + self.phase0
+                )
+                carrier = cp.exp(1j * phase).astype(cp.complex64)
+                carrier *= self.amplitude
             self.n_generated += n
             if return_gpu:
                 # The carrier is normally produced on the audio worker thread
@@ -237,16 +316,28 @@ class AudioCarrier:
             # Preserve the old "silence outside the source" behaviour.
             m[(idx < 0.0) | (idx >= audio_n - 1)] = 0.0
         t_rel = self.n_generated / self.fs + t_local
-        cum = self.integral + np.cumsum(m, dtype=np.float64) / self.fs
-        if n:
-            self.integral = float(cum[-1])
+        if self.modulation == "am":
+            env = 1.0 + self.am_depth * m
+            phase = 2.0 * math.pi * self.f_sound * t_rel + self.phase0
+            carrier = (
+                self.amplitude
+                * env.astype(np.float32)
+                * np.exp(1j * phase).astype(np.complex64)
+            )
+        else:
+            cum = self.integral + np.cumsum(m, dtype=np.float64) / self.fs
+            if n:
+                self.integral = float(cum[-1])
+            phase = (
+                2.0 * math.pi * self.f_sound * t_rel
+                + 2.0 * math.pi * self.deviation * cum
+                + self.phase0
+            )
+            carrier = (self.amplitude * np.exp(1j * phase)).astype(
+                np.complex64
+            )
         self.n_generated += n
-        phase = (
-            2.0 * math.pi * self.f_sound * t_rel
-            + 2.0 * math.pi * self.deviation * cum
-            + self.phase0
-        )
-        return (self.amplitude * np.exp(1j * phase)).astype(np.complex64)
+        return carrier
 
 
 # ---------------------------------------------------------------------------

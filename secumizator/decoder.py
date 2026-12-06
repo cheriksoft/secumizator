@@ -255,10 +255,16 @@ class VideoDecoder:
         self.rx_color = settings.rx_color_obj
         self.time_offset = float(time_offset)
         self.field_rate = self.rx_std.field_rate
-        self.geom: FrameGeometry = make_geometry(self.rx_std, self.fs)
-        self.geom.burst_n = int(
-            round(self.rx_std.burst_cycles / self.rx_color.fsc * self.fs)
+        self.out_w = int(self.rx_std.display_width)
+        self.geom: FrameGeometry = make_geometry(
+            self.rx_std, self.fs, self.out_w
         )
+        if self.rx_color.fsc > 0.0:
+            self.geom.burst_n = int(
+                round(self.rx_std.burst_cycles / self.rx_color.fsc * self.fs)
+            )
+        else:
+            self.geom.burst_n = 0
         self.geom.bp_blank_start = (
             self.geom.sync_n + self.geom.burst_start + self.geom.burst_n + 2
         )
@@ -289,7 +295,7 @@ class VideoDecoder:
         self._detail_a = np.asarray([1.0, -detail_a], dtype=np.float64)
         # Precomputed 720-pixel resampling of the native active line.
         n = self.geom.active_n
-        x = np.linspace(0.0, n - 1.0, 720, dtype=np.float64)
+        x = np.linspace(0.0, n - 1.0, self.out_w, dtype=np.float64)
         x0 = np.clip(np.floor(x).astype(np.int64), 0, n - 1)
         self._r_x0 = x0
         self._r_x1 = np.clip(x0 + 1, 0, n - 1)
@@ -508,10 +514,14 @@ class VideoDecoder:
         color = self.rx_color
         L = std.field_active_lines
         n = g.active_n
-        odd = (field_idx & 1) != 0
+        odd = std.interlaced and (field_idx & 1) != 0
         line_offset = 0.5 if odd else 0.0
         field_start = field_idx / self.field_rate
-        global_base = field_idx * (std.lines / 2.0)
+        global_base = (
+            field_idx * (std.lines / 2.0)
+            if std.interlaced
+            else field_idx * std.lines
+        )
 
         rng = np.random.default_rng(self.settings.seed + field_idx * 7919)
         sync_jitter = max(0.0, float(self.settings.sync_jitter)) / 100.0
@@ -575,6 +585,9 @@ class VideoDecoder:
                 u, v, y = self._apply_secam_crosstalk_cpu(
                     u, v, y, field_idx
                 )
+        elif color.system is ColorSystem.MONO:
+            u = np.zeros_like(y)
+            v = np.zeros_like(y)
         else:
             u, v = self._decode_pal_ntsc(c, full_seg, t_active, global_lines, scale)
 
@@ -617,7 +630,9 @@ class VideoDecoder:
         rgb8 = (rgb * 255.0 + 0.5).astype(np.uint8)
         if self.vhs is not None:
             rgb8 = self._vhs_field_artifacts(rgb8, rng)
-        return np.repeat(rgb8, 2, axis=0)
+        if std.interlaced:
+            return np.repeat(rgb8, 2, axis=0)
+        return rgb8
 
     def _decode_field_gpu(self, field_idx: int) -> np.ndarray:
         return self._decode_fields_gpu([field_idx])[0]
@@ -640,10 +655,14 @@ class VideoDecoder:
         line_starts_parts = []
         global_lines_parts = []
         for field_idx in field_indices:
-            odd = (field_idx & 1) != 0
+            odd = std.interlaced and (field_idx & 1) != 0
             line_offset = 0.5 if odd else 0.0
             field_start = field_idx / self.field_rate
-            global_base = field_idx * (std.lines / 2.0)
+            global_base = (
+                field_idx * (std.lines / 2.0)
+                if std.interlaced
+                else field_idx * std.lines
+            )
             rng = np.random.default_rng(self.settings.seed + field_idx * 7919)
             jitter = (
                 rng.normal(0.0, jitter_sigma, size=L)
@@ -719,6 +738,9 @@ class VideoDecoder:
                 u, v, y = self._apply_secam_crosstalk_gpu(
                     u, v, y, field_indices
                 )
+        elif color.system is ColorSystem.MONO:
+            u = cp.zeros_like(y)
+            v = cp.zeros_like(y)
         else:
             u, v = self._decode_pal_ntsc_field_gpu(
                 c, full_seg, t_active, global_lines, scale, line_times
@@ -752,19 +774,25 @@ class VideoDecoder:
         rgb = cp.stack([r, gg, b], axis=2)
         cp.clip(rgb, 0.0, 1.0, out=rgb)
         rgb8 = (rgb * cp.float32(255.0) + cp.float32(0.5)).astype(cp.uint8)
-        doubled = [
-            cp.repeat(rgb8[i * L:(i + 1) * L], 2, axis=0)
-            for i in range(len(field_indices))
-        ]
-        data = cp.asnumpy(cp.concatenate(doubled, axis=0))
+        if std.interlaced:
+            doubled = [
+                cp.repeat(rgb8[i * L:(i + 1) * L], 2, axis=0)
+                for i in range(len(field_indices))
+            ]
+            data = cp.asnumpy(cp.concatenate(doubled, axis=0))
+            return [
+                data[i * 2 * L:(i + 1) * 2 * L]
+                for i in range(len(field_indices))
+            ]
+        data = cp.asnumpy(rgb8)
         return [
-            data[i * 2 * L:(i + 1) * 2 * L]
+            data[i * L:(i + 1) * L]
             for i in range(len(field_indices))
         ]
 
     def _resample_720_gpu(self, a):
         cp = self._cp
-        if a.shape[1] == 720:
+        if a.shape[1] == self.out_w:
             return a.astype(cp.float32, copy=False)
         return (
             a[:, self._r_x0_gpu] * (1.0 - self._r_frac_gpu)
@@ -772,7 +800,7 @@ class VideoDecoder:
         ).astype(cp.float32)
 
     def _resample_720(self, a: np.ndarray) -> np.ndarray:
-        if a.shape[1] == 720:
+        if a.shape[1] == self.out_w:
             return a.astype(np.float32, copy=False)
         return (
             a[:, self._r_x0] * (1.0 - self._r_frac)
@@ -1321,11 +1349,19 @@ class VideoDecoder:
 # Audio decoder
 # ---------------------------------------------------------------------------
 class AudioDecoder:
-    """Extract the FM sound carrier from the IQ and demodulate it."""
+    """Extract an FM or AM sound carrier from the IQ and demodulate it."""
 
     DECIM = 32
 
-    def __init__(self, settings: RenderSettings, fs: int):
+    def __init__(
+        self,
+        settings: RenderSettings,
+        fs: int,
+        modulation: str = "fm",
+        sound_amplitude: float = 0.085,
+        am_depth: float = 0.8,
+        sound_bandwidth_khz: float = 15.0,
+    ):
         self.settings = settings
         self.fs = int(fs)
         self.tx_std = settings.tx_std_obj
@@ -1334,6 +1370,9 @@ class AudioDecoder:
         self.deviation = self.tx_std.sound_deviation_khz * 1e3
         self.fs_dec = self.fs / float(self.DECIM)
         self.use_gpu = bool(settings.use_cuda and gpu.available())
+        self.modulation = str(modulation).lower()
+        self.sound_amplitude = max(1e-4, float(sound_amplitude))
+        self.am_depth = max(0.05, min(0.95, float(am_depth)))
 
         # Complex low-pass around the sound carrier.
         self.audio_cutoff = 125e3
@@ -1370,7 +1409,13 @@ class AudioDecoder:
         # Audio-domain filters at the decimated rate.
         self.hp_sos = signal.butter(2, 80.0, btype="high", fs=self.fs_dec, output="sos")
         self.hp_zi = _sos_state(self.hp_sos)
-        self.lp_sos = signal.butter(4, 15000.0, btype="low", fs=self.fs_dec, output="sos")
+        lp_cutoff = min(
+            15000.0,
+            max(1000.0, float(sound_bandwidth_khz) * 1e3),
+        )
+        self.lp_sos = signal.butter(
+            4, lp_cutoff, btype="low", fs=self.fs_dec, output="sos"
+        )
         self.lp_zi = _sos_state(self.lp_sos)
 
         rc = self.rx_std.preemphasis_us * 1e-6
@@ -1410,13 +1455,21 @@ class AudioDecoder:
             self.total_in += n
             if dec.size == 0:
                 return np.zeros(0, dtype=np.float32)
-            if self._prev_base_gpu is None:
+            if self.modulation == "am":
+                env = cp.abs(dec)
+                audio_gpu = (
+                    env / cp.float32(self.sound_amplitude) - 1.0
+                ) / cp.float32(self.am_depth)
+                audio = cp.asnumpy(audio_gpu.astype(cp.float32))
+            elif self._prev_base_gpu is None:
                 joined = dec
                 diff = joined[1:] * cp.conj(joined[:-1])
                 freq = cp.angle(diff) / (2.0 * math.pi / self.fs_dec)
                 audio_gpu = cp.empty(dec.size, dtype=cp.float32)
                 audio_gpu[0] = 0.0
                 audio_gpu[1:] = (freq / self.deviation).astype(cp.float32)
+                self._prev_base_gpu = dec[-1].copy()
+                audio = cp.asnumpy(audio_gpu)
             else:
                 joined = cp.concatenate(
                     [self._prev_base_gpu.reshape(1), dec]
@@ -1424,8 +1477,8 @@ class AudioDecoder:
                 diff = joined[1:] * cp.conj(joined[:-1])
                 freq = cp.angle(diff) / (2.0 * math.pi / self.fs_dec)
                 audio_gpu = (freq / self.deviation).astype(cp.float32)
-            self._prev_base_gpu = dec[-1].copy()
-            audio = cp.asnumpy(audio_gpu)
+                self._prev_base_gpu = dec[-1].copy()
+                audio = cp.asnumpy(audio_gpu)
         else:
             phase = self.mixer_phase + (2.0 * math.pi * self.f_sound / self.fs) * np.arange(n, dtype=np.float64)
             base = iq_shift * np.exp(-1j * phase).astype(np.complex64)
@@ -1442,25 +1495,35 @@ class AudioDecoder:
             if dec.size == 0:
                 return np.zeros(0, dtype=np.float32)
 
-            if self.prev_base is None:
+            if self.modulation == "am":
+                env = np.abs(dec)
+                audio = (
+                    env / self.sound_amplitude - 1.0
+                ) / self.am_depth
+                audio = audio.astype(np.float32)
+            elif self.prev_base is None:
                 joined = dec
                 diff = joined[1:] * np.conj(joined[:-1])
                 freq = np.angle(diff) / (2.0 * math.pi / self.fs_dec)
                 audio = np.empty(dec.size, dtype=np.float32)
                 audio[0] = 0.0
                 audio[1:] = (freq / self.deviation).astype(np.float32)
+                self.prev_base = dec[-1].copy()
             else:
                 joined = np.concatenate([self.prev_base[None], dec])
                 diff = joined[1:] * np.conj(joined[:-1])
                 freq = np.angle(diff) / (2.0 * math.pi / self.fs_dec)
                 audio = (freq / self.deviation).astype(np.float32)
-            self.prev_base = dec[-1].copy()
+                self.prev_base = dec[-1].copy()
 
-        # Remove the FM carrier offset / DC and de-emphasise.
+        # Remove the carrier offset / DC.  AM radio has no FM de-emphasis.
         audio, self.hp_zi = signal.sosfilt(self.hp_sos, audio, zi=self.hp_zi)
-        y, zf = signal.lfilter(
-            self.deemph_b, self.deemph_a, audio, zi=self.deemph_zi
-        )
-        self.deemph_zi = zf
+        if self.modulation == "am":
+            y = audio
+        else:
+            y, zf = signal.lfilter(
+                self.deemph_b, self.deemph_a, audio, zi=self.deemph_zi
+            )
+            self.deemph_zi = zf
         y, self.lp_zi = signal.sosfilt(self.lp_sos, y, zi=self.lp_zi)
         return np.clip(y, -0.98, 0.98).astype(np.float32)

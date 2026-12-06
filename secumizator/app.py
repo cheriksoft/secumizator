@@ -351,6 +351,7 @@ class MainWindow(QMainWindow):
         self.media_info: Optional[MediaInfo] = None
         self.preview_thread: Optional[PreviewThread] = None
         self.render_thread: Optional[RenderThread] = None
+        self.live_window = None
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(450)
@@ -697,6 +698,9 @@ class MainWindow(QMainWindow):
         self.render_btn.setObjectName("renderButton")
         self.render_btn.setEnabled(False)
         rl.addWidget(self.render_btn)
+        self.live_btn = QPushButton("ЖИВОЙ ПРИЁМ (без MP4)")
+        self.live_btn.setEnabled(False)
+        rl.addWidget(self.live_btn)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -786,6 +790,7 @@ class MainWindow(QMainWindow):
         self.preview_btn.clicked.connect(self.start_preview)
         self.reset_btn.clicked.connect(self.reset_distortions)
         self.render_btn.clicked.connect(self.start_render)
+        self.live_btn.clicked.connect(self.start_live)
         self.cancel_btn.clicked.connect(self.cancel_render)
         self.open_output_btn.clicked.connect(self.open_output)
         self.save_preview_btn.clicked.connect(self.save_preview)
@@ -815,6 +820,7 @@ class MainWindow(QMainWindow):
             self.audio_check,
             self.reset_btn,
             self.preview_btn,
+            self.live_btn,
             self.time_slider,
             self.auto_preview,
         ]
@@ -845,6 +851,7 @@ class MainWindow(QMainWindow):
         has_media = self.media_info is not None
         self.preview_btn.setEnabled(has_media and not self._busy)
         self.render_btn.setEnabled(has_media and not self._busy)
+        self.live_btn.setEnabled(has_media and not self._busy)
         self.save_preview_btn.setEnabled(self.last_received_qimage is not None and not self._busy)
         self.open_output_btn.setEnabled(bool(self.last_output) and not self._busy)
 
@@ -965,16 +972,26 @@ class MainWindow(QMainWindow):
         rx = self._current_rx_std()
         tx_col = self.tx_color_combo.currentData() or tx.default_color.value
         rx_col = self.rx_color_combo.currentData() or rx.default_color.value
+        if not tx.has_sound:
+            sound = "без звука"
+        elif not tx.sound_in_iq:
+            sound = "AM-радио 9 кГц"
+        else:
+            sound = (
+                f"{tx.sound_modulation.upper()} "
+                f"+{tx.sound_offset_mhz:g} МГц"
+            )
         self.tx_info.setText(
             f"канал {tx.channel_mhz:g} МГц · видео {tx.video_bw_mhz:g} МГц · "
-            f"звук +{tx.sound_offset_mhz:g} МГц · остаточная БП {tx.vestige_mhz:g} МГц\n"
+            f"звук {sound} · остаточная БП {tx.vestige_mhz:g} МГц\n"
             f"{tx.lines} строк, {tx.fps:.3f} кадр/с; {tx_col}"
         )
-        out_w, out_h = (720, 576) if rx.lines == 625 else (720, 480)
-        out_fps = 50.0 if rx.lines == 625 else 60000 / 1001
+        out_w, out_h = rx.display_width, rx.active_lines
+        out_fps = rx.output_fps
+        scan = "деинтерлейс с удвоением" if rx.interlaced else "progressive"
         self.rx_info.setText(
             f"{rx.lines} строк → {out_w}×{out_h} @ {out_fps:.3f} FPS "
-            f"(деинтерлейс с удвоением)\n"
+            f"({scan})\n"
             f"цветность {rx_col}; полоса видео {rx.video_bw_mhz:g} МГц"
         )
         if tx.lines != rx.lines:
@@ -1159,11 +1176,57 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка", "Не удалось сохранить изображение.")
 
     # ------------------------------------------------------------------
+    # Live preview (no MP4)
+    # ------------------------------------------------------------------
+    def start_live(self) -> None:
+        if self._busy or self.media_info is None:
+            return
+        settings = self.settings_from_ui()
+        if not settings.input_path:
+            QMessageBox.warning(self, "Живой приём", "Не выбран входной файл.")
+            return
+        from .live import LiveWindow
+
+        if self.live_window is not None:
+            self.live_window.close()
+        self._busy = True
+        self._set_busy(True, render_active=True)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("Живой приём…")
+        self.statusBar().showMessage("Живой приём без записи MP4…")
+        self.log.appendPlainText("")
+        self.log.appendPlainText(
+            f"=== ЖИВОЙ ПРИЁМ: {time.strftime('%H:%M:%S')} ==="
+        )
+        window = LiveWindow()
+        self.live_window = window
+        window.show()
+
+        def progress(pct: int, text: str) -> None:
+            self.progress_bar.setValue(max(0, min(100, pct)))
+            self.status_label.setText(text)
+            self.statusBar().showMessage(text)
+            window.set_progress(pct, text)
+
+        def log(text: str) -> None:
+            self.log.appendPlainText(text)
+            window.set_log(text)
+
+        try:
+            window.run_sync(settings, progress, log)
+        finally:
+            self._busy = False
+            self._set_busy(False)
+
+    # ------------------------------------------------------------------
     # Render
     # ------------------------------------------------------------------
     def start_render(self) -> None:
         if self._busy or self.media_info is None:
             return
+        if self.live_window is not None:
+            self.live_window.close()
+            self.live_window = None
         settings = self.settings_from_ui()
         if not settings.input_path:
             QMessageBox.warning(self, "Эфир", "Не выбран входной файл.")
@@ -1200,6 +1263,12 @@ class MainWindow(QMainWindow):
         self.render_thread.start()
 
     def cancel_render(self) -> None:
+        if self.live_window is not None and not self.live_window._closed:
+            self.live_window.close()
+            self.cancel_btn.setEnabled(False)
+            self.status_label.setText("Остановка живого приёма…")
+            self.statusBar().showMessage("Остановка живого приёма…")
+            return
         if self.render_thread is not None and self.render_thread.isRunning():
             self.render_thread.cancel()
             self.cancel_btn.setEnabled(False)
@@ -1257,6 +1326,9 @@ class MainWindow(QMainWindow):
     # Close
     # ------------------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self.live_window is not None:
+            self.live_window.close()
+            self.live_window = None
         if self.render_thread is not None and self.render_thread.isRunning():
             res = QMessageBox.question(
                 self,
@@ -1294,10 +1366,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--input", "-i", default="", help="входной видеофайл")
     p.add_argument("--output", "-o", default="", help="итоговый сжатый файл")
-    p.add_argument("--tx", default="D", help="стандарт передатчика (B,D,G,H,I,K,K',L,M,N)")
-    p.add_argument("--tx-color", default="", help="PAL, SECAM, MESECAM или NTSC (по умолчанию для стандарта)")
-    p.add_argument("--rx", default="D", help="стандарт приёмника")
-    p.add_argument("--rx-color", default="", help="PAL, SECAM, MESECAM или NTSC (по умолчанию для стандарта)")
+    p.add_argument(
+        "--tx",
+        default="D",
+        help="стандарт передатчика (B,D,G,H,I,K,K',L,M,N,A,E,F,"
+        "MECH30,MECH60,MECH120,MECH180,HD1035,HD1080,HD1080_60,HD1250)",
+    )
+    p.add_argument(
+        "--tx-color",
+        default="",
+        help="PAL, SECAM, MESECAM, NTSC или MONO (по умолчанию для стандарта)",
+    )
+    p.add_argument("--rx", default="D", help="стандарт приёмника (те же ключи)")
+    p.add_argument(
+        "--rx-color",
+        default="",
+        help="PAL, SECAM, MESECAM, NTSC или MONO (по умолчанию для стандарта)",
+    )
     p.add_argument("--distance", type=float, default=20.0, help="км до передатчика")
     p.add_argument("--noise", type=float, default=10.0, help="шум, 0..100")
     p.add_argument("--ghosting", type=float, default=10.0, help="переотражения, 0..100")
@@ -1324,6 +1409,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preview-time", type=float, default=1.0, help="позиция превью, с")
     p.add_argument("--preview-out", default="preview.png", help="PNG принятого кадра")
     p.add_argument("--source-out", default="", help="PNG исходного кадра (необязательно)")
+    p.add_argument(
+        "--live",
+        action="store_true",
+        help="живой приём в отдельном окне без записи MP4",
+    )
     p.add_argument("--render", action="store_true", help="рендер без GUI")
     return p
 
@@ -1367,6 +1457,22 @@ def _settings_from_args(args) -> RenderSettings:
         source_fps=info.fps,
     )
     return s
+
+
+def run_live_cli(args) -> int:
+    prepare_temp_dir()
+    try:
+        settings = _settings_from_args(args)
+    except Exception as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 2
+    from .live import run_live
+
+    try:
+        return run_live(settings)
+    except Exception as exc:
+        print(f"Ошибка живого приёма: {exc}", file=sys.stderr)
+        return 1
 
 
 def run_cli(args) -> int:
@@ -1427,6 +1533,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.live:
+        return run_live_cli(args)
     if args.render or args.preview:
         return run_cli(args)
 
