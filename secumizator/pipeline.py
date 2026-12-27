@@ -899,40 +899,6 @@ def _receive(
                     break
                 yield iq
 
-    # Live preview is paced to the receiver's real output field rate.  Once
-    # decoding is faster than real time, running flat out would fill the
-    # bounded RGB queue and make it discard the oldest frames; pacing keeps
-    # every field, smooth motion and audio/video sync while still dropping
-    # frames gracefully if the receiver ever falls behind.
-    frame_period = 1.0 / max(1.0, float(settings.output_fps))
-    live_start: Optional[float] = None
-    paced_frames = 0
-
-    def write_frame(encoder, frame: np.ndarray) -> None:
-        nonlocal live_start, paced_frames
-        if not live:
-            encoder.write(frame)
-            return
-        if live_start is None:
-            live_start = time.monotonic()
-            target = live_start
-        else:
-            target = live_start + paced_frames * frame_period
-        delay = target - time.monotonic()
-        if delay > 0:
-            # time.sleep() uses Windows' high-resolution timer (unlike
-            # threading.Event.wait, which can round 20 ms up to 31 ms).
-            deadline = time.monotonic() + delay
-            while True:
-                if cancel.is_set():
-                    raise OperationCancelled()
-                left = deadline - time.monotonic()
-                if left <= 0.0:
-                    break
-                time.sleep(min(left, 0.02))
-        paced_frames += 1
-        encoder.write(frame)
-
     if live:
         encoder_ctx = _FrameCallbackWriter(frame_sink)
     else:
@@ -961,7 +927,7 @@ def _receive(
                     comp_full, comp_luma = vhs_video.process(comp_full, comp_luma)
                 fields = video.feed(comp_full, comp_luma, start)
                 for _field_idx, frame in fields:
-                    write_frame(encoder, frame)
+                    encoder.write(frame)
                     written_frames += 1
                 while len(audio_futures) > 1:
                     audio_futures.pop(0).result()
@@ -974,7 +940,7 @@ def _receive(
                 progress(min(95, pct), f"Приём: {processed/fs:.2f} / {total_expected/fs:.2f} с")
             # Flush the last partial field.
             for _field_idx, frame in video.flush(processed):
-                write_frame(encoder, frame)
+                encoder.write(frame)
                 written_frames += 1
     finally:
         if audio_executor is not None:

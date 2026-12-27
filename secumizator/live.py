@@ -11,6 +11,7 @@ import math
 import queue
 import threading
 import time
+from collections import deque
 from typing import Optional
 
 import numpy as np
@@ -173,47 +174,52 @@ class LiveWindow(QWidget):
         self.setMinimumSize(320, 240)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setStyleSheet("background: black;")
-        # ~1 s of frames; bounded so latency never accumulates.
-        buffer_frames = max(4, min(50, int(round(float(fps)))))
+        self._fps_target = max(1.0, float(fps))
+        self._frame_period = 1.0 / self._fps_target
+        # Small jitter buffer.  The receiver blocks on this queue when it is
+        # full, so production is naturally throttled to the steady display
+        # clock instead of overflowing or dropping frames.
+        buffer_frames = max(3, min(12, int(round(self._fps_target * 0.16))))
         self._frame_queue: "queue.Queue" = queue.Queue(maxsize=buffer_frames)
         self._image: Optional[QImage] = None
         self._frame_ref: Optional[np.ndarray] = None
         self._dropped = 0
         self._shown = 0
-        self._last_fps_t = time.monotonic()
-        self._last_fps_n = 0
+        self._present_times: "deque[float]" = deque(
+            maxlen=max(10, int(round(self._fps_target * 1.5)))
+        )
+        self._last_fps_t = 0.0
         self._fps = 0.0
         self._progress = 0
         self._status = "Подготовка…"
         self._closed = False
+        self._source_done = False
+        self._next_frame_t: Optional[float] = None
+        self._ideal_t: Optional[float] = None
+        self._max_correction = min(0.002, self._frame_period * 0.05)
         self._worker = None
         self._fonts = {}
 
         self.audio = LiveAudio(self)
         self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        # Poll a little faster than the frame rate so a newly decoded field
-        # is presented promptly without repainting unchanged frames.
-        self._timer.setInterval(
-            max(5, min(20, int(round(500.0 / max(1.0, float(fps))))))
-        )
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
+        self._timer.start(0)
 
     def offer_frame(self, frame: np.ndarray) -> None:
-        """Thread-safe frame sink called from the receiver thread."""
-        if self._closed:
-            return
-        try:
-            if self._frame_queue.full():
-                try:
-                    self._frame_queue.get_nowait()
-                    self._dropped += 1
-                except queue.Empty:
-                    pass
-            self._frame_queue.put_nowait(frame)
-        except queue.Full:
-            self._dropped += 1
+        """Thread-safe frame sink called from the receiver thread.
+
+        Blocks (with a short timeout so closing stays responsive) while the
+        GUI queue is full.  That applies backpressure to the receiver and
+        keeps frame pacing smooth without discarding frames.
+        """
+        while not self._closed:
+            try:
+                self._frame_queue.put(frame, timeout=0.05)
+                return
+            except queue.Full:
+                continue
 
     def present_frame(self, frame: np.ndarray) -> None:
         """Display one frame immediately (must be called in the GUI thread)."""
@@ -234,25 +240,58 @@ class LiveWindow(QWidget):
                 3 * w,
                 QImage.Format.Format_RGB888,
             )
-            self._shown += 1
             now = time.monotonic()
-            if now - self._last_fps_t >= 0.5:
-                self._fps = (
-                    self._shown - self._last_fps_n
-                ) / (now - self._last_fps_t)
-                self._last_fps_n = self._shown
-                self._last_fps_t = now
+            self._present_times.append(now)
+            self._shown += 1
+            if len(self._present_times) >= 2:
+                span = self._present_times[-1] - self._present_times[0]
+                if span >= 0.4 and now - self._last_fps_t >= 0.25:
+                    self._fps = (len(self._present_times) - 1) / span
+                    self._last_fps_t = now
         except Exception:
             pass
 
+    def _schedule_tick(self, delay_s: float) -> None:
+        if self._closed:
+            return
+        ms = int(math.ceil(max(0.0, delay_s) * 1000.0))
+        self._timer.start(max(0, min(1000, ms)))
+
     def _tick(self) -> None:
+        if self._closed:
+            return
+        now = time.monotonic()
+        if self._next_frame_t is not None and now + 0.001 < self._next_frame_t:
+            self._schedule_tick(self._next_frame_t - now)
+            return
         try:
             frame = self._frame_queue.get_nowait()
         except queue.Empty:
             frame = None
-        if frame is not None:
-            self.present_frame(frame)
-            self.update()
+        if frame is None:
+            if self._source_done:
+                return
+            # No frame yet (startup or underrun).  Drop the phase anchor and
+            # poll briefly; when a frame arrives the clock starts from now.
+            self._next_frame_t = None
+            self._ideal_t = None
+            self._schedule_tick(0.005)
+            return
+        self.present_frame(frame)
+        # Force the paint now so the image changes at the scheduled instant
+        # rather than whenever the event loop next gets round to it.
+        self.repaint()
+        if self._ideal_t is None:
+            self._ideal_t = now
+        late = max(0.0, now - self._ideal_t)
+        # Advance the ideal grid by one frame, but recover any lateness
+        # gradually (at most ~5% per frame) instead of presenting a burst of
+        # two frames a few milliseconds apart after a timer hiccup.
+        self._ideal_t += self._frame_period
+        correction = min(late, self._max_correction)
+        next_t = now + self._frame_period - correction
+        self._next_frame_t = next_t
+        self._schedule_tick(next_t - time.monotonic())
 
     def on_worker_finished(self, ok: bool, error: str) -> None:
         if ok:
@@ -260,6 +299,7 @@ class LiveWindow(QWidget):
         else:
             self._status = f"Ошибка: {error}"
         self._worker = None
+        self._source_done = True
         self.update()
 
     def set_progress(self, pct: int, text: str) -> None:
