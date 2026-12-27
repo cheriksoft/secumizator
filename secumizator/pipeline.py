@@ -22,22 +22,22 @@ from . import gpu
 from .composite import CompositeGenerator
 from .decoder import AudioDecoder, ReceiverFrontEnd, VideoDecoder
 from .ffmpeg_io import (
+    AudioStreamReader,
     MediaInfo,
     RawVideoEncoder,
     VideoFrameReader,
     mux_final,
     nvenc_available,
     probe,
-    read_audio,
 )
 from .rf import (
     AUDIO_RATE,
+    AMRadioProcessor,
     AudioCarrier,
     ChannelSimulator,
     VSBFilter,
     make_video_envelope,
     make_video_envelope_gpu,
-    process_am_radio,
 )
 from .settings import RenderSettings
 from .standards import tx_sample_rate
@@ -45,6 +45,10 @@ from .vhs import VHSAudioStage, VHSProfile, VHSVideoStage
 
 APP_DIR = Path(__file__).resolve().parent.parent
 TEMP_DIR = APP_DIR / "temp"
+# Source audio is decoded in short blocks so multi-hour recordings do not
+# allocate gigabytes of float64 samples / lookup tables.
+AUDIO_BLOCK_SECONDS = 8.0
+RADIO_BLOCK_SECONDS = 4.0
 
 
 class OperationCancelled(Exception):
@@ -361,9 +365,14 @@ def _queued_iq(
     cancel: threading.Event,
     abort: threading.Event,
 ) -> Iterable[np.ndarray]:
-    """Collect transmitter frames into receiver-sized IQ chunks."""
+    """Collect transmitter frames into receiver-sized IQ chunks.
+
+    With CUDA the transmitter leaves the quantised IQ frames on the GPU; the
+    queue then never copies multi-megabyte frames through host memory.
+    """
     parts: List[np.ndarray] = []
     have = 0
+    xp = None
     while True:
         if cancel.is_set() or abort.is_set():
             raise OperationCancelled()
@@ -373,16 +382,19 @@ def _queued_iq(
             continue
         if item is None:
             break
+        if xp is None:
+            cp = gpu.cupy() if gpu.available() else None
+            xp = cp if cp is not None and isinstance(item, cp.ndarray) else np
         parts.append(item)
         have += item.size
         while have >= chunk_samples:
-            buf = parts[0] if len(parts) == 1 else np.concatenate(parts)
+            buf = parts[0] if len(parts) == 1 else xp.concatenate(parts)
             yield buf[:chunk_samples]
             rest = buf[chunk_samples:]
             parts = [rest] if rest.size else []
             have = rest.size
     if have:
-        yield parts[0] if len(parts) == 1 else np.concatenate(parts)
+        yield parts[0] if len(parts) == 1 else xp.concatenate(parts)
 
 
 class _FrameCallbackWriter:
@@ -452,13 +464,33 @@ def _transmit(
         f"{tx_std.field_rate:.3f} полей/с, IQ {fs/1e6:.3f} МГц"
     )
 
+    audio_reader: Optional[AudioStreamReader] = None
     audio = None
+    audio_source_ok = False
     if settings.has_audio and tx_std.has_sound:
-        audio = read_audio(settings.input_path, AUDIO_RATE)
-        if audio is None:
-            log("Звуковая дорожка не декодирована — передача без звука.")
+        if tx_std.sound_in_iq:
+            try:
+                audio_reader = AudioStreamReader(
+                    settings.input_path, AUDIO_RATE
+                )
+                audio = audio_reader.read_block(AUDIO_BLOCK_SECONDS)
+            except Exception:
+                audio = np.zeros(0, dtype=np.float32)
+            if audio is not None and audio.size:
+                audio_source_ok = True
+                log(
+                    f"Звук: потоково (блок {AUDIO_BLOCK_SECONDS:g} с), "
+                    f"несущая +{tx_std.sound_offset_mhz:g} МГц"
+                )
+            else:
+                audio = None
+                if audio_reader is not None:
+                    audio_reader.close()
+                    audio_reader = None
+                log("Звуковая дорожка не декодирована — передача без звука.")
         else:
-            log(f"Звук: {audio.size/AUDIO_RATE:.2f} с, несущая +{tx_std.sound_offset_mhz:g} МГц")
+            # The mechanical-TV sound service is decoded in the receiver.
+            audio_source_ok = True
     elif not tx_std.has_sound:
         log("Этот исторический формат передаётся без звуковой несущей.")
 
@@ -474,18 +506,34 @@ def _transmit(
         tx_std,
         fs,
         audio,
-        has_audio=bool(
-            settings.has_audio
-            and tx_std.has_sound
-            and tx_std.sound_in_iq
-            and audio is not None
-        ),
+        has_audio=bool(audio_source_ok and tx_std.sound_in_iq),
         use_gpu=settings.use_cuda and gpu.available(),
         modulation=tx_std.sound_modulation,
         amplitude=tx_std.sound_amplitude,
         am_depth=tx_std.am_depth,
         sound_bandwidth_khz=tx_std.sound_bandwidth_khz,
     )
+    audio_samples_read = int(audio.size) if audio is not None else 0
+    audio_block_end = audio_samples_read / float(AUDIO_RATE)
+    audio_eof = audio_reader is None
+
+    def ensure_audio_for(t0: float, span: float) -> None:
+        """Keep the carrier supplied with the current streamed audio block."""
+        nonlocal audio_samples_read, audio_block_end, audio_eof
+        if audio_reader is None or audio_eof:
+            return
+        while t0 + span > audio_block_end - 0.05:
+            try:
+                block = audio_reader.read_block(AUDIO_BLOCK_SECONDS)
+            except Exception:
+                block = np.zeros(0, dtype=np.float32)
+            if block.size == 0:
+                audio_eof = True
+                break
+            start_time = audio_samples_read / float(AUDIO_RATE)
+            audio_carrier.set_audio_block(block, start_time)
+            audio_samples_read += block.size
+            audio_block_end = audio_samples_read / float(AUDIO_RATE)
     channel = ChannelSimulator(settings, fs, use_gpu=settings.use_cuda and gpu.available())
     scale = _iq_scale(settings.iq_bits)
 
@@ -502,7 +550,7 @@ def _transmit(
         "tx_color": tx_color.system.value,
         "lines": tx_std.lines,
         "has_audio": bool(
-            settings.has_audio and tx_std.has_sound and audio is not None
+            settings.has_audio and tx_std.has_sound and audio_source_ok
         ),
         "sound_offset_mhz": tx_std.sound_offset_mhz,
         "sound_modulation": tx_std.sound_modulation,
@@ -553,6 +601,7 @@ def _transmit(
         t0 = frame_idx * tx_std.frame_time
         audio_future = None
         if audio_executor is not None:
+            ensure_audio_for(t0, tx_std.frame_time)
             audio_future = audio_executor.submit(
                 audio_carrier.generate,
                 t0,
@@ -597,9 +646,8 @@ def _transmit(
             iq = channel.process(
                 iq, frame_idx, t0, gpu_input=True, return_gpu=True
             )
-            iq_out = tx_cp.asnumpy(
-                _quantize_iq_gpu(iq, scale, settings.iq_bits)
-            )
+            iq_q = _quantize_iq_gpu(iq, scale, settings.iq_bits)
+            iq_out = iq_q if sink is not None else tx_cp.asnumpy(iq_q)
         else:
             iq = iq_video + iq_audio
             iq = channel.process(iq, frame_idx, t0)
@@ -646,6 +694,8 @@ def _transmit(
     finally:
         if audio_executor is not None:
             audio_executor.shutdown(wait=True)
+        if audio_reader is not None:
+            audio_reader.close()
         if fh is not None:
             fh.close()
         reader.close()
@@ -715,10 +765,17 @@ def _receive(
     has_audio = bool(meta.get("has_audio", False))
     sound_in_iq = bool(meta.get("sound_in_iq", True))
     has_iq_audio = has_audio and sound_in_iq
-    radio_audio = None
+    # In live mode with no audio output device there is no reason to decode
+    # or spool the sound track at all.
+    need_audio_out = bool(audio_sink is not None or not live)
+    radio_reader: Optional[AudioStreamReader] = None
+    radio_proc: Optional[AMRadioProcessor] = None
+    radio_pending = np.zeros(0, dtype=np.float32)
     radio_rate = AUDIO_RATE
-    radio_pos = 0
-    if settings.distort_audio and has_iq_audio:
+    radio_generated = 0
+    radio_delivered = 0
+    radio_eof = True
+    if settings.distort_audio and has_iq_audio and need_audio_out:
         audio_dec = AudioDecoder(
             settings,
             fs,
@@ -729,25 +786,47 @@ def _receive(
         )
         if vhs_profile is not None:
             vhs_audio = VHSAudioStage(vhs_profile, audio_dec.fs_dec)
-        if audio_sink is None:
+        if audio_sink is None and not live:
             audio_fh = open(audio_raw_path, "wb", buffering=1024 * 1024)
-    elif settings.distort_audio and has_audio and not sound_in_iq:
-        raw = read_audio(settings.input_path, AUDIO_RATE)
-        if raw is not None and raw.size:
-            radio_audio = process_am_radio(
-                raw,
+    elif (
+        settings.distort_audio
+        and has_audio
+        and not sound_in_iq
+        and need_audio_out
+    ):
+        stream = None
+        try:
+            stream = AudioStreamReader(settings.input_path, AUDIO_RATE)
+            first = stream.read_block(RADIO_BLOCK_SECONDS)
+        except Exception:
+            first = np.zeros(0, dtype=np.float32)
+        if first is not None and first.size:
+            radio_reader = stream
+            radio_proc = AMRadioProcessor(
                 AUDIO_RATE,
                 bandwidth_khz=float(meta.get("sound_bandwidth_khz", 9.0)),
                 depth=float(meta.get("am_depth", 0.8)),
             )
-            if audio_sink is None:
+            out = radio_proc.process(first)
+            radio_pending = out
+            radio_generated = out.size
+            radio_eof = False
+            if audio_sink is None and not live:
                 audio_fh = open(audio_raw_path, "wb", buffering=1024 * 1024)
-                audio_fh.write(radio_audio.astype("<f4").tobytes())
             log("Звук: отдельный AM-радиоканал, 9 кГц.")
         else:
+            if stream is not None:
+                stream.close()
             log("Звуковая дорожка отсутствует.")
     elif not settings.distort_audio and (has_iq_audio or has_audio):
         log("Звук будет взят из исходника без эфирных искажений.")
+    elif (
+        live
+        and audio_sink is None
+        and settings.distort_audio
+        and (has_iq_audio or has_audio)
+    ):
+        log("Звук в живом приёме отключён (нет аудиовыхода).")
     else:
         log("Звуковая дорожка отсутствует.")
 
@@ -763,6 +842,39 @@ def _receive(
                 audio_sink(audio, int(round(audio_dec.fs_dec)))
             elif audio_fh is not None:
                 audio_fh.write(audio.astype("<f4").tobytes())
+
+    def emit_radio_until(target: int) -> None:
+        """Stream the separate AM-radio track up to the video position."""
+        nonlocal radio_pending, radio_generated, radio_delivered, radio_eof
+        if radio_reader is None or radio_proc is None:
+            return
+        while not radio_eof and radio_generated < target:
+            try:
+                block = radio_reader.read_block(RADIO_BLOCK_SECONDS)
+            except Exception:
+                block = np.zeros(0, dtype=np.float32)
+            if block.size == 0:
+                radio_eof = True
+                break
+            out = radio_proc.process(block)
+            if out.size == 0:
+                continue
+            radio_pending = (
+                out
+                if radio_pending.size == 0
+                else np.concatenate([radio_pending, out])
+            )
+            radio_generated += out.size
+        if target <= radio_delivered or radio_pending.size == 0:
+            return
+        take = min(target - radio_delivered, radio_pending.size)
+        chunk = radio_pending[:take]
+        radio_pending = radio_pending[take:]
+        radio_delivered += take
+        if audio_sink is not None:
+            audio_sink(chunk, radio_rate)
+        elif audio_fh is not None:
+            audio_fh.write(chunk.astype("<f4").tobytes())
 
     video_path = temp_dir / "video.mp4"
     chunk_samples = max(4096, int(fs * 0.20))
@@ -786,6 +898,40 @@ def _receive(
                 if iq.size == 0:
                     break
                 yield iq
+
+    # Live preview is paced to the receiver's real output field rate.  Once
+    # decoding is faster than real time, running flat out would fill the
+    # bounded RGB queue and make it discard the oldest frames; pacing keeps
+    # every field, smooth motion and audio/video sync while still dropping
+    # frames gracefully if the receiver ever falls behind.
+    frame_period = 1.0 / max(1.0, float(settings.output_fps))
+    live_start: Optional[float] = None
+    paced_frames = 0
+
+    def write_frame(encoder, frame: np.ndarray) -> None:
+        nonlocal live_start, paced_frames
+        if not live:
+            encoder.write(frame)
+            return
+        if live_start is None:
+            live_start = time.monotonic()
+            target = live_start
+        else:
+            target = live_start + paced_frames * frame_period
+        delay = target - time.monotonic()
+        if delay > 0:
+            # time.sleep() uses Windows' high-resolution timer (unlike
+            # threading.Event.wait, which can round 20 ms up to 31 ms).
+            deadline = time.monotonic() + delay
+            while True:
+                if cancel.is_set():
+                    raise OperationCancelled()
+                left = deadline - time.monotonic()
+                if left <= 0.0:
+                    break
+                time.sleep(min(left, 0.02))
+        paced_frames += 1
+        encoder.write(frame)
 
     if live:
         encoder_ctx = _FrameCallbackWriter(frame_sink)
@@ -815,31 +961,28 @@ def _receive(
                     comp_full, comp_luma = vhs_video.process(comp_full, comp_luma)
                 fields = video.feed(comp_full, comp_luma, start)
                 for _field_idx, frame in fields:
-                    encoder.write(frame)
+                    write_frame(encoder, frame)
                     written_frames += 1
                 while len(audio_futures) > 1:
                     audio_futures.pop(0).result()
                 processed += iq.size
-                if radio_audio is not None and audio_sink is not None:
-                    audio_end = int(processed / fs * radio_rate)
-                    if audio_end > radio_pos:
-                        audio_sink(
-                            radio_audio[radio_pos:audio_end], radio_rate
-                        )
-                        radio_pos = audio_end
+                if radio_proc is not None:
+                    emit_radio_until(int(processed / fs * radio_rate))
                 pct = rx_base + int(
                     (95 - rx_base) * processed / max(1, total_expected)
                 )
                 progress(min(95, pct), f"Приём: {processed/fs:.2f} / {total_expected/fs:.2f} с")
             # Flush the last partial field.
             for _field_idx, frame in video.flush(processed):
-                encoder.write(frame)
+                write_frame(encoder, frame)
                 written_frames += 1
     finally:
         if audio_executor is not None:
             for future in audio_futures:
                 future.result()
             audio_executor.shutdown(wait=True)
+        if radio_reader is not None:
+            radio_reader.close()
         if audio_fh is not None:
             audio_fh.close()
 
@@ -918,7 +1061,18 @@ def render(
         n_est = max(1, int(round(settings.duration * tx_std.fps)))
         total_hint = n_est * int(round(tx_std.frame_time * fs))
 
-        frame_queue: "queue.Queue" = queue.Queue(maxsize=8)
+        # ~1 second of TX frames decouples IQ generation from reception
+        # without allowing unbounded latency/memory growth.  On high-width
+        # formats cap queued GPU IQ frames by bytes so VRAM stays bounded.
+        frame_samples_est = max(1, int(round(tx_std.frame_time * fs)))
+        frame_bytes = frame_samples_est * 8
+        max_queue_frames = max(
+            4, min(30, (192 * 1024 * 1024) // frame_bytes)
+        )
+        tx_buffer = max(
+            4, min(max_queue_frames, int(round(tx_std.fps)))
+        )
+        frame_queue: "queue.Queue" = queue.Queue(maxsize=tx_buffer)
         abort = threading.Event()
         meta_holder = {}
         meta_ready = threading.Event()

@@ -142,6 +142,14 @@ class CompositeGenerator:
         self.fs = int(fs)
         self.width = int(std.display_width)
         self.crosstalk = max(0.0, min(100.0, float(crosstalk))) / 100.0
+        # Which colour-difference planes are actually used by this system.
+        # SECAM/MESECAM only need Y, B-Y, R-Y; PAL/NTSC only need Y, U, V;
+        # MONO only needs Y.  Avoid converting/interpolating unused planes.
+        self._need_by_ry = bool(self.color.is_secam)
+        self._need_uv = bool(
+            not self.color.is_secam
+            and self.color.system is not ColorSystem.MONO
+        )
         detail_tau = 0.7e-6
         detail_a = math.exp(-1.0 / (detail_tau * self.fs))
         self._detail_b = np.asarray([1.0 - detail_a], dtype=np.float64)
@@ -253,9 +261,28 @@ class CompositeGenerator:
                     "burst_idx": cp.asarray(self._burst_idx),
                     "sync_idx": cp.asarray(sync_idx),
                     "vsync_mask": cp.asarray(vsync_mask),
-                    "detail_b": cp.asarray(self._detail_b),
-                    "detail_a": cp.asarray(self._detail_a),
+                    "detail_b": cp.asarray(
+                        self._detail_b, dtype=cp.float32
+                    ),
+                    "detail_a": cp.asarray(
+                        self._detail_a, dtype=cp.float32
+                    ),
                 }
+                active_idx_np = (
+                    active_a0[:, None]
+                    + np.arange(g.active_n, dtype=np.int64)[None, :]
+                )[self._active_valid]
+                self._gp["flat_active_idx"] = cp.asarray(
+                    active_idx_np.ravel()
+                )
+                if self.burst_n > 0:
+                    burst_cols = (
+                        self._burst_b0[:, None]
+                        + np.arange(self.burst_n, dtype=np.float64)[None, :]
+                    ) / float(fs)
+                    self._gp["burst_phase_base"] = cp.asarray(
+                        self.omega * burst_cols
+                    )
             except Exception:
                 self.use_gpu = False
                 self._cp = None
@@ -268,27 +295,24 @@ class CompositeGenerator:
         gg = rgb_f[:, :, 1]
         b = rgb_f[:, :, 2]
         y = 0.299 * r + 0.587 * gg + 0.114 * b
-        by = b - y
-        ry = r - y
-        u = 0.492 * by
-        v = 0.877 * ry
-        return y, by, ry, u, v
+        if self._need_by_ry:
+            return y, b - y, r - y
+        if self._need_uv:
+            return y, 0.492 * (b - y), 0.877 * (r - y)
+        return y, None, None
 
     def _apply_overload_gpu(self, yuv, overload: float):
         cp = self._cp
-        y, by, ry, u, v = yuv
+        y, c1, c2 = yuv
         over = max(0.0, min(1.0, float(overload) / 100.0))
         if over <= 1e-6:
-            return y, by, ry, u, v
+            return y, c1, c2
         y = cp.clip(y * (1.0 + 0.65 * over), 0.0, 1.0)
         chroma_scale = 1.0 - 0.25 * over
-        return (
-            y,
-            by * chroma_scale,
-            ry * chroma_scale,
-            u * chroma_scale,
-            v * chroma_scale,
-        )
+        if c1 is not None:
+            c1 = c1 * chroma_scale
+            c2 = c2 * chroma_scale
+        return y, c1, c2
 
     def _interp2d_gpu(self, arr, src_lines):
         gp = self._gp
@@ -319,23 +343,24 @@ class CompositeGenerator:
             second = self._apply_overload_gpu(self._yuv_gpu(rgb_second), overload)
 
         def prepare(yuv, src_lines):
-            y, by, ry, u, v = yuv
+            y, c1, c2 = yuv
+            if c1 is None:
+                return self._interp2d_gpu(y, src_lines), None, None
             return (
                 self._interp2d_gpu(y, src_lines),
-                self._interp2d_gpu(by, src_lines),
-                self._interp2d_gpu(ry, src_lines),
-                self._interp2d_gpu(u, src_lines),
-                self._interp2d_gpu(v, src_lines),
+                self._interp2d_gpu(c1, src_lines),
+                self._interp2d_gpu(c2, src_lines),
             )
 
-        y1, by1, ry1, u1, v1 = prepare(first, gp["f1_src"])
-        y2, by2, ry2, u2, v2 = prepare(second, gp["f2_src"])
+        y1, c11, c12 = prepare(first, gp["f1_src"])
+        y2, c21, c22 = prepare(second, gp["f2_src"])
         n = g.active_n
         y_all = cp.concatenate([y1, y2], axis=0)
-        by_all = cp.concatenate([by1, by2], axis=0)
-        ry_all = cp.concatenate([ry1, ry2], axis=0)
-        u_all = cp.concatenate([u1, u2], axis=0)
-        v_all = cp.concatenate([v1, v2], axis=0)
+        if c11 is not None:
+            c1_all = cp.concatenate([c11, c21], axis=0)
+            c2_all = cp.concatenate([c12, c22], axis=0)
+        else:
+            c1_all = c2_all = None
 
         comp = cp.full(g.frame_samples, BLANK_LEVEL, dtype=cp.float32)
         comp[gp["sync_idx"]] = SYNC_LEVEL
@@ -345,16 +370,14 @@ class CompositeGenerator:
         line_odd = gp["active_line_odd"] ^ int(base_odd)
         active = BLANK_LEVEL + 0.7 * y_all
         valid = gp["active_valid"]
-        idx = (
-            gp["active_a0"][:, None] + cp.arange(n, dtype=cp.int64)[None, :]
-        )[valid]
-        active = active[valid]
+        active_sel = active[valid]
+        flat_idx = gp["flat_active_idx"]
 
         if color.is_secam:
             m = cp.where(
                 line_odd[:, None] == 0,
-                1.5 * by_all,
-                -1.9 * ry_all,
+                1.5 * c1_all,
+                -1.9 * c2_all,
             )
             if self.crosstalk > 0.0:
                 # Luma detail leaks into the SECAM FM chroma, producing
@@ -365,41 +388,41 @@ class CompositeGenerator:
                 hp_y = y_all - y_lag
                 gate = 0.3 + 0.7 / (1.0 + 2.5 * cp.abs(m))
                 m = m + cp.float32(self.crosstalk * 0.55) * hp_y * gate
-            m = cp.clip(m, -1.2, 1.2).astype(cp.float64)
+            m = cp.clip(m, -1.2, 1.2).astype(cp.float32)
             center = cp.where(
                 line_odd == 0,
-                cp.float64(self.secam_db),
-                cp.float64(self.secam_dr),
+                cp.float32(self.secam_db),
+                cp.float32(self.secam_dr),
             )
             deviation = cp.where(
                 line_odd == 0,
-                cp.float64(self.secam_dev_db),
-                cp.float64(self.secam_dev_dr),
+                cp.float32(self.secam_dev_db),
+                cp.float32(self.secam_dev_dr),
             )
             inst = center[:, None] + deviation[:, None] * m
-            phase = (
-                2.0 * math.pi * cp.cumsum(inst, axis=1, dtype=cp.float64) / fs
+            phase = cp.cumsum(inst, axis=1, dtype=cp.float32) * cp.float32(
+                2.0 * math.pi / fs
             )
-            chroma = cp.float32(SECAM_AMP) * cp.cos(phase).astype(cp.float32)
+            chroma = cp.float32(SECAM_AMP) * cp.cos(phase)
             chroma *= gp["gate"][None, :]
-            values = (active + chroma[valid]).astype(cp.float32)
+            values = (active_sel + chroma[valid]).astype(cp.float32)
         elif color.system is ColorSystem.MONO:
-            values = active.astype(cp.float32)
+            values = active_sel.astype(cp.float32)
         else:
             a0 = gp["active_a0"][:, None]
             t_abs = t_frame + (
                 a0 + cp.arange(n, dtype=cp.float64)[None, :]
             ) / fs
             ph = self.omega * t_abs
-            v_term = v_all.astype(cp.float64) * cp.cos(ph)
+            v_term = c2_all.astype(cp.float64) * cp.cos(ph)
             if color.system is ColorSystem.PAL:
                 v_sign = cp.where(line_odd == 0, 1.0, -1.0).astype(cp.float64)
                 v_term = v_sign[:, None] * v_term
             chroma = cp.float32(CHROMA_AMP) * (
-                u_all.astype(cp.float64) * cp.sin(ph) + v_term
+                c1_all.astype(cp.float64) * cp.sin(ph) + v_term
             )
-            values = (active + chroma[valid]).astype(cp.float32)
-        comp[idx.ravel()] = values.ravel()
+            values = (active_sel + chroma[valid]).astype(cp.float32)
+        comp[flat_idx] = values.ravel()
 
         # Back-porch colour burst / SECAM identification.
         if self.burst_n <= 0:
@@ -407,11 +430,7 @@ class CompositeGenerator:
             cp.clip(comp, -0.05, 1.35, out=comp)
             return comp
         burst_odd = gp["burst_line_odd"] ^ int(base_odd)
-        b0 = gp["burst_b0"][:, None]
-        tb = t_frame + (
-            b0 + cp.arange(self.burst_n, dtype=cp.float64)[None, :]
-        ) / fs
-        ph = self.omega * tb
+        ph = cp.float64(self.omega * t_frame) + gp["burst_phase_base"]
         system = color.system
         if system is ColorSystem.PAL:
             phase = cp.radians(135.0 + 90.0 * burst_odd.astype(cp.float64))

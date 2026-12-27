@@ -352,6 +352,7 @@ class MainWindow(QMainWindow):
         self.preview_thread: Optional[PreviewThread] = None
         self.render_thread: Optional[RenderThread] = None
         self.live_window = None
+        self.live_worker = None
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(450)
@@ -1185,10 +1186,22 @@ class MainWindow(QMainWindow):
         if not settings.input_path:
             QMessageBox.warning(self, "Живой приём", "Не выбран входной файл.")
             return
-        from .live import LiveWindow
+        from .live import LiveWindow, LiveWorker
 
+        # Make sure a previous live worker is fully stopped before dropping
+        # its reference: destroying a running QThread is fatal in Qt.
+        if self.live_worker is not None:
+            if self.live_worker.isRunning():
+                self.live_worker.cancel.set()
+                if self.live_window is not None:
+                    self.live_window.close()
+                if not self.live_worker.wait(10000):
+                    return
+            self.live_worker.deleteLater()
+            self.live_worker = None
         if self.live_window is not None:
             self.live_window.close()
+            self.live_window = None
         self._busy = True
         self._set_busy(True, render_active=True)
         self.progress_bar.setValue(0)
@@ -1198,25 +1211,36 @@ class MainWindow(QMainWindow):
         self.log.appendPlainText(
             f"=== ЖИВОЙ ПРИЁМ: {time.strftime('%H:%M:%S')} ==="
         )
-        window = LiveWindow()
+        window = LiveWindow(fps=settings.output_fps)
+        worker = LiveWorker(settings, window)
+        worker.progress.connect(self._on_live_progress)
+        worker.log.connect(self._append_log)
+        worker.done.connect(window.on_worker_finished)
+        worker.done.connect(self._on_live_done)
+        window.closed.connect(worker.cancel.set)
         self.live_window = window
+        self.live_worker = worker
         window.show()
+        worker.start()
 
-        def progress(pct: int, text: str) -> None:
-            self.progress_bar.setValue(max(0, min(100, pct)))
-            self.status_label.setText(text)
-            self.statusBar().showMessage(text)
-            window.set_progress(pct, text)
+    def _on_live_progress(self, pct: int, text: str) -> None:
+        self.progress_bar.setValue(max(0, min(100, pct)))
+        self.status_label.setText(text)
+        self.statusBar().showMessage(text)
 
-        def log(text: str) -> None:
-            self.log.appendPlainText(text)
-            window.set_log(text)
-
-        try:
-            window.run_sync(settings, progress, log)
-        finally:
-            self._busy = False
-            self._set_busy(False)
+    def _on_live_done(self, ok: bool, error: str) -> None:
+        if not ok and error:
+            self.log.appendPlainText(f"Живой приём: {error}")
+        else:
+            self.log.appendPlainText("Живой приём завершён.")
+        self._busy = False
+        self._set_busy(False)
+        worker = self.live_worker
+        if worker is not None:
+            if worker.isRunning():
+                worker.wait(5000)
+            worker.deleteLater()
+            self.live_worker = None
 
     # ------------------------------------------------------------------
     # Render
@@ -1326,7 +1350,16 @@ class MainWindow(QMainWindow):
     # Close
     # ------------------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self.live_window is not None:
+        if self.live_worker is not None and self.live_worker.isRunning():
+            self.live_worker.cancel.set()
+            if self.live_window is not None:
+                self.live_window.close()
+            if not self.live_worker.wait(15000):
+                event.ignore()
+                return
+            self.live_worker = None
+            self.live_window = None
+        elif self.live_window is not None:
             self.live_window.close()
             self.live_window = None
         if self.render_thread is not None and self.render_thread.isRunning():

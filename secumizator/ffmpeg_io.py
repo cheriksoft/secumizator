@@ -274,7 +274,7 @@ class VideoFrameReader:
             cmd,
             stdout=subprocess.PIPE,
             stderr=self._err,
-            bufsize=10**8,
+            bufsize=1024 * 1024,
         )
 
     def __iter__(self) -> Iterator[np.ndarray]:
@@ -423,6 +423,76 @@ def read_audio(path: str, sample_rate: int = 96000, mono: bool = True) -> Option
     return data
 
 
+class AudioStreamReader:
+    """Decode a source audio track in bounded blocks instead of all at once."""
+
+    def __init__(self, path: str, sample_rate: int = 96000):
+        if not FFMPEG:
+            raise RuntimeError("ffmpeg не найден.")
+        self.rate = int(sample_rate)
+        self._err = _stderr_file()
+        cmd = [
+            FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-i", str(path), "-vn", "-ac", "1", "-ar", str(self.rate),
+            "-f", "f32le", "-",
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=self._err,
+            bufsize=256 * 1024,
+        )
+        self.closed = False
+
+    def read_block(self, seconds: float = 5.0) -> np.ndarray:
+        if self.closed or self.proc.stdout is None:
+            return np.zeros(0, dtype=np.float32)
+        want = max(1, int(self.rate * float(seconds))) * 4
+        chunks = []
+        remaining = want
+        while remaining > 0:
+            data = self.proc.stdout.read(remaining)
+            if not data:
+                break
+            chunks.append(data)
+            remaining -= len(data)
+        if not chunks:
+            return np.zeros(0, dtype=np.float32)
+        raw = b"".join(chunks)
+        n = len(raw) // 4
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
+        return np.frombuffer(raw[:n * 4], dtype="<f4").astype(
+            np.float32, copy=True
+        )
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if self.proc.stdout is not None:
+                self.proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=30)
+        except Exception:
+            pass
+        self._err.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
 def extract_audio_raw(path: str, out_path: str, sample_rate: int = 48000) -> bool:
     """Extract mono float32 audio to a raw file for muxing."""
     if not FFMPEG:
@@ -489,7 +559,7 @@ class RawVideoEncoder:
         ]
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self._err,
-            bufsize=10**8,
+            bufsize=1024 * 1024,
         )
         self.closed = False
 

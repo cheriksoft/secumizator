@@ -135,6 +135,134 @@ def prepare_am_audio(
     return np.clip(x, -0.98, 0.98).astype(np.float32)
 
 
+class AudioPreprocessor:
+    """Block-wise broadcast audio chain with continuous filter state.
+
+    The memory-bounded pipeline feeds long recordings a few seconds at a time.
+    Pre-emphasis/AM low-pass state and the limiter gain are carried between
+    blocks, so concatenating the processed blocks is seamless and memory use
+    does not grow with the source duration.
+    """
+
+    def __init__(
+        self,
+        modulation: str,
+        rc_seconds: float = 50e-6,
+        bandwidth_khz: float = 15.0,
+        rate: int = AUDIO_RATE,
+    ):
+        self.modulation = str(modulation).lower()
+        self.rate = int(rate)
+        self.rc_seconds = float(rc_seconds)
+        self.alpha = (1.0 / self.rate) / (
+            self.rc_seconds + 1.0 / self.rate
+        )
+        self.prev_x: Optional[float] = None
+        self.gain: Optional[float] = None
+        self._am_sos = None
+        self._am_zi = None
+        if self.modulation == "am":
+            cutoff = min(
+                max(1000.0, float(bandwidth_khz) * 1e3), 0.45 * self.rate
+            )
+            self._am_sos = sp_signal.butter(
+                4, cutoff, btype="low", fs=self.rate, output="sos"
+            )
+            self._am_zi = np.zeros(
+                (self._am_sos.shape[0], 2), dtype=np.float64
+            )
+
+    def process(self, audio: np.ndarray) -> np.ndarray:
+        x = np.asarray(audio, dtype=np.float64)
+        if x.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        if x.size < 2:
+            if self.modulation == "am":
+                return x.astype(np.float32)
+            if self.prev_x is not None:
+                self.prev_x = float(x[-1])
+            return x.astype(np.float32)
+        if self.modulation == "am":
+            y, self._am_zi = sp_signal.sosfilt(
+                self._am_sos, x, zi=self._am_zi
+            )
+        else:
+            alpha = self.alpha
+            y = np.empty_like(x)
+            if self.prev_x is None:
+                y[0] = x[0] / alpha
+                y[1:] = (x[1:] - (1.0 - alpha) * x[:-1]) / alpha
+            else:
+                y[0] = (x[0] - (1.0 - alpha) * self.prev_x) / alpha
+                y[1:] = (x[1:] - (1.0 - alpha) * x[:-1]) / alpha
+            self.prev_x = float(x[-1])
+
+        # Broadcast limiter.  Normalise each block to a stable level, but
+        # ramp from the previous block's gain to avoid audible pumping on
+        # block boundaries.
+        peak = float(np.percentile(np.abs(y), 99.9)) if y.size else 1.0
+        target = min(4.0, 0.95 / max(peak, 0.05))
+        if self.gain is None:
+            gain_arr = target
+        else:
+            ramp = min(y.size, max(1, int(0.05 * self.rate)))
+            gain_arr = np.full(y.size, target, dtype=np.float64)
+            gain_arr[:ramp] = np.linspace(
+                self.gain, target, ramp, endpoint=False
+            )
+        self.gain = target
+        y *= gain_arr
+        y = np.tanh(y * 1.05)
+        if self.modulation == "am":
+            y = np.clip(y, -0.98, 0.98)
+        else:
+            y = np.clip(y, -1.0, 1.0)
+        return y.astype(np.float32)
+
+
+class AMRadioProcessor:
+    """Streaming simulation of the separate mechanical-TV AM radio channel."""
+
+    def __init__(
+        self,
+        rate: int = AUDIO_RATE,
+        bandwidth_khz: float = 9.0,
+        depth: float = 0.8,
+    ):
+        self.rate = int(rate)
+        self.depth = max(0.05, float(depth))
+        self.pre = AudioPreprocessor(
+            "am", bandwidth_khz=bandwidth_khz, rate=self.rate
+        )
+        self.carrier_hz = min(0.35 * self.rate, 32000.0)
+        self.rng = np.random.default_rng(0xA9)
+        self.sos = sp_signal.butter(
+            4,
+            min(max(1000.0, float(bandwidth_khz) * 1e3), 0.45 * self.rate),
+            btype="low",
+            fs=self.rate,
+            output="sos",
+        )
+        self.zi = np.zeros((self.sos.shape[0], 2), dtype=np.float64)
+        self.total = 0
+
+    def process(self, audio: np.ndarray) -> np.ndarray:
+        x = self.pre.process(audio)
+        if x.size < 2:
+            self.total += x.size
+            return x
+        n = x.size
+        t = (self.total + np.arange(n, dtype=np.float64)) / float(self.rate)
+        am = (1.0 + self.depth * x) * np.cos(
+            2.0 * math.pi * self.carrier_hz * t
+        )
+        am = am + self.rng.normal(0.0, 0.006, n)
+        env = np.abs(am) - 1.0
+        y, self.zi = sp_signal.sosfilt(self.sos, env, zi=self.zi)
+        self.total += n
+        return np.clip(y / self.depth, -0.98, 0.98).astype(np.float32)
+
+
 def process_am_radio(
     audio: np.ndarray,
     rate: int = AUDIO_RATE,
@@ -148,26 +276,7 @@ def process_am_radio(
     detects it.  It is a baseband equivalent of the separate AM radio service
     used alongside mechanical television.
     """
-    x = prepare_am_audio(audio, bandwidth_khz, rate)
-    if x.size < 2:
-        return x
-    n = x.size
-    t = np.arange(n, dtype=np.float64) / float(rate)
-    carrier_hz = min(0.35 * rate, 32000.0)
-    am = (1.0 + depth * x) * np.cos(2.0 * math.pi * carrier_hz * t)
-    rng = np.random.default_rng(0xA9)
-    am = am + rng.normal(0.0, 0.006, n)
-    env = np.abs(am)
-    env = env - 1.0
-    sos = sp_signal.butter(
-        4,
-        min(max(1000.0, bandwidth_khz * 1e3), 0.45 * rate),
-        btype="low",
-        fs=rate,
-        output="sos",
-    )
-    y = sp_signal.sosfilt(sos, env)
-    return np.clip(y / max(depth, 0.05), -0.98, 0.98).astype(np.float32)
+    return AMRadioProcessor(rate, bandwidth_khz, depth).process(audio)
 
 
 def preemphasize(audio: np.ndarray, rc_seconds: float, rate: int = AUDIO_RATE) -> np.ndarray:
@@ -213,21 +322,17 @@ class AudioCarrier:
         self.deviation = float(std.sound_deviation_khz) * 1e3
         self.modulation = str(modulation).lower()
         self.am_depth = max(0.05, min(0.95, float(am_depth)))
-        if self.has_audio:
-            if self.modulation == "am":
-                self.audio = prepare_am_audio(
-                    audio, sound_bandwidth_khz
-                )
-            else:
-                self.audio = preemphasize(
-                    audio, std.preemphasis_us * 1e-6
-                )
-            self._audio_t = np.arange(self.audio.size, dtype=np.float64)
-            self._audio_f64 = self.audio.astype(np.float64)
-        else:
-            self.audio = None
-            self._audio_t = None
-            self._audio_f64 = None
+        self.preemphasis_us = float(std.preemphasis_us)
+        self.sound_bandwidth_khz = float(sound_bandwidth_khz)
+        self.audio = None
+        self._audio_t = np.zeros(0, dtype=np.float64)
+        self._audio_f64 = np.zeros(0, dtype=np.float64)
+        self._audio_start_time = 0.0
+        self._preprocessor = AudioPreprocessor(
+            self.modulation,
+            rc_seconds=self.preemphasis_us * 1e-6,
+            bandwidth_khz=self.sound_bandwidth_khz,
+        )
         self.integral = 0.0
         self.n_generated = 0
         self.phase0 = 0.0
@@ -238,9 +343,37 @@ class AudioCarrier:
         if self.use_gpu and self.has_audio:
             try:
                 cp = gpu.cupy()
+                self._integral_gpu = cp.float64(0.0)
+            except Exception:
+                self.use_gpu = False
+        if self.has_audio:
+            self.set_audio_block(audio, 0.0)
+
+    def set_audio_block(
+        self, audio: Optional[np.ndarray], start_time: float
+    ) -> None:
+        """Replace the source-audio block while keeping carrier phase state.
+
+        Blocks must be supplied in increasing time order.  The pre-emphasis
+        filter state and limiter gain are carried across blocks, so a long
+        track can be streamed without holding it in memory.
+        """
+        self._audio_start_time = float(start_time)
+        if audio is None or len(audio) == 0:
+            self.audio = None
+            self._audio_t = np.zeros(0, dtype=np.float64)
+            self._audio_f64 = np.zeros(0, dtype=np.float64)
+            self._audio_gpu = None
+            self._audio_t_gpu = None
+            return
+        self.audio = self._preprocessor.process(audio)
+        self._audio_t = np.arange(self.audio.size, dtype=np.float64)
+        self._audio_f64 = self.audio.astype(np.float64)
+        if self.use_gpu:
+            try:
+                cp = gpu.cupy()
                 self._audio_gpu = cp.asarray(self._audio_f64)
                 self._audio_t_gpu = cp.asarray(self._audio_t)
-                self._integral_gpu = cp.float64(0.0)
             except Exception:
                 self.use_gpu = False
                 self._audio_gpu = None
@@ -252,7 +385,7 @@ class AudioCarrier:
         n: int,
         return_gpu: bool = False,
     ):
-        if not self.has_audio:
+        if not self.has_audio or self._audio_f64.size == 0:
             if return_gpu and self.use_gpu:
                 cp = gpu.cupy()
                 return cp.zeros(n, dtype=cp.complex64)
@@ -265,12 +398,13 @@ class AudioCarrier:
                 cached = (t_local, t_local * cp.float64(AUDIO_RATE))
                 self._gpu_t_cache[n] = cached
             t_local, t_rate = cached
-            idx = cp.float64(t_abs_start * AUDIO_RATE) + t_rate
+            local_start = t_abs_start - self._audio_start_time
+            idx = cp.float64(local_start * AUDIO_RATE) + t_rate
             m = cp.interp(idx, self._audio_t_gpu, self._audio_gpu)
             audio_n = self._audio_t.size
             if n and (
-                t_abs_start < 0.0
-                or t_abs_start + (n - 1) / self.fs >= (audio_n - 1) / AUDIO_RATE
+                local_start < 0.0
+                or local_start + (n - 1) / self.fs >= (audio_n - 1) / AUDIO_RATE
             ):
                 valid = (idx >= 0.0) & (idx < audio_n - 1)
                 m = cp.where(valid, m, cp.float64(0.0))
@@ -307,7 +441,8 @@ class AudioCarrier:
 
         # One time base is reused for the audio lookup and the carrier phase.
         t_local = np.arange(n, dtype=np.float64) * (1.0 / self.fs)
-        idx = t_abs_start * AUDIO_RATE + t_local * AUDIO_RATE
+        local_start = t_abs_start - self._audio_start_time
+        idx = local_start * AUDIO_RATE + t_local * AUDIO_RATE
         # np.interp is substantially faster than two fancy-index gathers for
         # the 700k samples of one TV frame.
         m = np.interp(idx, self._audio_t, self._audio_f64)

@@ -14,7 +14,7 @@ import time
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QRect, QThread, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
@@ -162,14 +162,20 @@ class LiveAudio:
 class LiveWindow(QWidget):
     closed = Signal()
 
-    def __init__(self, title: str = "Secumizator — живой приём"):
+    def __init__(
+        self,
+        title: str = "Secumizator — живой приём",
+        fps: float = 50.0,
+    ):
         super().__init__()
         self.setWindowTitle(title)
         self.resize(720, 576)
         self.setMinimumSize(320, 240)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setStyleSheet("background: black;")
-        self._frame_queue: "queue.Queue" = queue.Queue(maxsize=8)
+        # ~1 s of frames; bounded so latency never accumulates.
+        buffer_frames = max(4, min(50, int(round(float(fps)))))
+        self._frame_queue: "queue.Queue" = queue.Queue(maxsize=buffer_frames)
         self._image: Optional[QImage] = None
         self._frame_ref: Optional[np.ndarray] = None
         self._dropped = 0
@@ -180,11 +186,17 @@ class LiveWindow(QWidget):
         self._progress = 0
         self._status = "Подготовка…"
         self._closed = False
-        self._sync_cancel: Optional[threading.Event] = None
+        self._worker = None
+        self._fonts = {}
 
         self.audio = LiveAudio(self)
         self._timer = QTimer(self)
-        self._timer.setInterval(20)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        # Poll a little faster than the frame rate so a newly decoded field
+        # is presented promptly without repainting unchanged frames.
+        self._timer.setInterval(
+            max(5, min(20, int(round(500.0 / max(1.0, float(fps))))))
+        )
         self._timer.timeout.connect(self._tick)
         self._timer.start()
 
@@ -234,60 +246,21 @@ class LiveWindow(QWidget):
             pass
 
     def _tick(self) -> None:
-        frame = None
-        # Drain to the newest frame; the display must not build latency.
-        while True:
-            try:
-                frame = self._frame_queue.get_nowait()
-            except queue.Empty:
-                break
+        try:
+            frame = self._frame_queue.get_nowait()
+        except queue.Empty:
+            frame = None
         if frame is not None:
             self.present_frame(frame)
-        self.update()
-
-    def run_sync(self, settings, progress_cb=None, log_cb=None) -> None:
-        """Run the receiver in the GUI thread, yielding between frames.
-
-        This avoids Python GIL starvation between a decode QThread and the GUI
-        paint timer: each decoded frame is painted immediately, then Qt
-        processes pending window/audio events.
-        """
-        from .pipeline import OperationCancelled, render
-
-        self._sync_cancel = threading.Event()
-        self._timer.stop()
-        self._status = "Живой приём…"
-        self.update()
-        QApplication.processEvents()
-
-        def frame_sink(frame: np.ndarray) -> None:
-            if self._sync_cancel is not None and self._sync_cancel.is_set():
-                raise OperationCancelled()
-            self.present_frame(frame)
-            QApplication.processEvents()
-
-        progress_cb = progress_cb or self.set_progress
-        log_cb = log_cb or self.set_log
-        try:
-            render(
-                settings,
-                progress_cb=progress_cb,
-                log_cb=log_cb,
-                cancel_event=self._sync_cancel,
-                frame_sink=frame_sink,
-                audio_sink=(
-                    self.audio.feed if self.audio.enabled else None
-                ),
-            )
-            self._status = "Поток завершён. Можно закрыть окно."
-        except OperationCancelled:
-            self._status = "Остановлено."
-        except Exception as exc:
-            self._status = f"Ошибка: {type(exc).__name__}: {exc}"
-        finally:
-            self.audio.close()
             self.update()
-            QApplication.processEvents()
+
+    def on_worker_finished(self, ok: bool, error: str) -> None:
+        if ok:
+            self._status = "Поток завершён. Можно закрыть окно."
+        else:
+            self._status = f"Ошибка: {error}"
+        self._worker = None
+        self.update()
 
     def set_progress(self, pct: int, text: str) -> None:
         self._progress = int(pct)
@@ -298,6 +271,16 @@ class LiveWindow(QWidget):
         self._status = text
         self.update()
 
+    def _font(self, points: int, bold: bool = False) -> QFont:
+        key = (points, bold)
+        font = self._fonts.get(key)
+        if font is None:
+            font = QFont("Segoe UI", points)
+            if bold:
+                font.setBold(True)
+            self._fonts[key] = font
+        return font
+
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(0, 0, 0))
@@ -305,27 +288,29 @@ class LiveWindow(QWidget):
         img = self._image
         if img is not None and not img.isNull():
             iw, ih = img.width(), img.height()
-            scale = min(r.width() / iw, r.height() / ih)
-            tw, th = max(1, int(iw * scale)), max(1, int(ih * scale))
-            x = (r.width() - tw) // 2
-            y = (r.height() - th) // 2
-            p.drawImage(
-                QRect(x, y, tw, th),
-                img,
-                QRect(0, 0, iw, ih),
-            )
+            if iw == r.width() and ih == r.height():
+                # Common 1:1 case: avoid QPainter scaling work entirely.
+                p.drawImage(0, 0, img)
+            else:
+                scale = min(r.width() / iw, r.height() / ih)
+                tw, th = max(1, int(iw * scale)), max(1, int(ih * scale))
+                x = (r.width() - tw) // 2
+                y = (r.height() - th) // 2
+                p.drawImage(
+                    QRect(x, y, tw, th),
+                    img,
+                    QRect(0, 0, iw, ih),
+                )
 
         # Compact HUD; it is intentionally small so it does not cover the
         # picture.  F11 makes the window fullscreen, Esc closes it.
         p.fillRect(8, 8, min(r.width() - 16, 520), 72, QColor(0, 0, 0, 170))
         p.setPen(QColor(230, 230, 230))
-        f = QFont("Segoe UI", max(10, r.width() // 75))
-        f.setBold(True)
-        p.setFont(f)
+        p.setFont(self._font(max(10, r.width() // 75), bold=True))
         p.drawText(
             18, 30, f"{self._progress:3d}%  {self._status[:90]}"
         )
-        p.setFont(QFont("Segoe UI", max(8, r.width() // 95)))
+        p.setFont(self._font(max(8, r.width() // 95)))
         p.setPen(QColor(180, 220, 255))
         p.drawText(
             18,
@@ -349,11 +334,46 @@ class LiveWindow(QWidget):
     def closeEvent(self, event) -> None:
         self._closed = True
         self._timer.stop()
-        if self._sync_cancel is not None:
-            self._sync_cancel.set()
         self.audio.close()
         self.closed.emit()
         super().closeEvent(event)
+
+
+class LiveWorker(QThread):
+    """Run IQ generation (inside render) and receiver decoding off the GUI."""
+
+    progress = Signal(int, str)
+    log = Signal(str)
+    done = Signal(bool, str)
+
+    def __init__(self, settings, window: LiveWindow):
+        super().__init__()
+        self.settings = settings
+        self.window = window
+        self.cancel = threading.Event()
+        window._worker = self
+
+    def run(self) -> None:
+        from .pipeline import OperationCancelled, render
+
+        try:
+            render(
+                self.settings,
+                progress_cb=self.progress.emit,
+                log_cb=self.log.emit,
+                cancel_event=self.cancel,
+                frame_sink=self.window.offer_frame,
+                audio_sink=(
+                    self.window.audio.feed
+                    if self.window.audio.enabled
+                    else None
+                ),
+            )
+            self.done.emit(True, "")
+        except OperationCancelled:
+            self.done.emit(False, "остановлено пользователем")
+        except Exception as exc:
+            self.done.emit(False, f"{type(exc).__name__}: {exc}")
 
 
 def run_live(settings) -> int:
@@ -361,9 +381,16 @@ def run_live(settings) -> int:
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
-    window = LiveWindow()
+    window = LiveWindow(fps=settings.output_fps)
+    worker = LiveWorker(settings, window)
+    worker.progress.connect(window.set_progress)
+    worker.log.connect(window.set_log)
+    worker.done.connect(window.on_worker_finished)
+    window.closed.connect(worker.cancel.set)
     window.show()
-    window.run_sync(settings)
-    if not window._closed:
+    worker.start()
+    try:
         return app.exec()
-    return 0
+    finally:
+        worker.cancel.set()
+        worker.wait(15000)
