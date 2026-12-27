@@ -99,6 +99,10 @@ class ReceiverFrontEnd:
         self.video_zi = _sos_state(self.video_sos)
 
         # Luma channel: remove the colour subcarrier and limit the bandwidth.
+        fm_into_quadrature = bool(
+            settings.tx_color_obj.is_secam
+            and self.rx_color.system in (ColorSystem.PAL, ColorSystem.NTSC)
+        )
         if self.rx_color.is_secam:
             lo = max(0.4e6, 3.55e6)
             hi = min(0.46 * self.fs, 4.95e6)
@@ -106,6 +110,20 @@ class ReceiverFrontEnd:
                 2, [lo, hi], btype="bandstop", fs=self.fs, output="sos"
             )
             luma_cut = 3.65e6
+        elif fm_into_quadrature:
+            # A PAL/NTSC notch centred on its own burst misses much of the
+            # SECAM FM chroma (Db/Dr carriers and deviation).  Use a deeper,
+            # wider luminance notch so the picture stays sharp and clean.
+            lo = max(0.4e6, 3.90e6)
+            hi = min(0.47 * self.fs, 4.72e6)
+            self.luma_notch = signal.butter(
+                4, [lo, hi], btype="bandstop", fs=self.fs, output="sos"
+            )
+            luma_cut = min(
+                self.rx_std.video_bw_mhz * 1e6 * 0.95,
+                4.45e6,
+                max(2.8e6, self.rx_color.fsc * 0.98),
+            )
         else:
             fsc = self.rx_color.fsc
             bw = max(0.45e6, fsc / 5.0)
@@ -265,7 +283,15 @@ class VideoDecoder:
         self.settings = settings
         self.fs = int(fs)
         self.rx_std = settings.rx_std_obj
+        self.tx_color = settings.tx_color_obj
         self.rx_color = settings.rx_color_obj
+        # FM SECAM chroma fed into a PAL/NTSC quadrature decoder cannot lock:
+        # a real colour killer rejects most of it.  Keep a weak, vertically
+        # smoothed residual false colour, leaving luminance intact.
+        self._fm_into_quadrature = bool(
+            self.tx_color.is_secam
+            and self.rx_color.system in (ColorSystem.PAL, ColorSystem.NTSC)
+        )
         self.time_offset = float(time_offset)
         self.field_rate = self.rx_std.field_rate
         self.out_w = int(self.rx_std.display_width)
@@ -645,6 +671,7 @@ class VideoDecoder:
             v = np.zeros_like(y)
         else:
             u, v = self._decode_pal_ntsc(c, full_seg, t_active, global_lines, scale)
+            u, v = self._quad_mismatch_chroma_cpu(u, v)
 
         # SECAM FM chroma is very sensitive at the line edges because the
         # transmitter gates the carrier there.  Replace the noisy edge
@@ -819,6 +846,7 @@ class VideoDecoder:
             u, v = self._decode_pal_ntsc_field_gpu(
                 c, full_seg, t_active, global_lines, scale, line_times
             )
+            u, v = self._quad_mismatch_chroma_gpu(u, v)
 
         if color.is_secam:
             edge = max(8, int(round(n * 0.022)))
@@ -1178,6 +1206,57 @@ class VideoDecoder:
             ).astype(cp.float32)
             v = v * s[:, None]
         return u, v
+
+    def _quad_mismatch_chroma_cpu(self, u, v):
+        if not self._fm_into_quadrature:
+            return u, v
+        L = self.rx_std.field_active_lines
+        rows, n = u.shape
+        if L >= 4 and rows % L == 0:
+            uf = u.reshape(-1, L, n)
+            vf = v.reshape(-1, L, n)
+            up = np.pad(uf, ((0, 0), (2, 2), (0, 0)), mode="edge")
+            vp = np.pad(vf, ((0, 0), (2, 2), (0, 0)), mode="edge")
+            u = (
+                up[:, 0:L] + up[:, 1:L + 1]
+                + up[:, 2:L + 2] + up[:, 3:L + 3]
+            ) * 0.25
+            v = (
+                vp[:, 0:L] + vp[:, 1:L + 1]
+                + vp[:, 2:L + 2] + vp[:, 3:L + 3]
+            ) * 0.25
+            u = u.reshape(rows, n)
+            v = v.reshape(rows, n)
+        gain = np.float32(0.70)
+        return (u * gain).astype(np.float32), (v * gain).astype(np.float32)
+
+    def _quad_mismatch_chroma_gpu(self, u, v):
+        if not self._fm_into_quadrature:
+            return u, v
+        cp = self._cp
+        L = self.rx_std.field_active_lines
+        rows, n = u.shape
+        if L >= 4 and rows % L == 0:
+            uf = u.reshape(-1, L, n)
+            vf = v.reshape(-1, L, n)
+            up = cp.concatenate(
+                [uf[:, :2], uf, uf[:, -2:]], axis=1
+            )
+            vp = cp.concatenate(
+                [vf[:, :2], vf, vf[:, -2:]], axis=1
+            )
+            u = (
+                up[:, 0:L] + up[:, 1:L + 1]
+                + up[:, 2:L + 2] + up[:, 3:L + 3]
+            ) * cp.float32(0.25)
+            v = (
+                vp[:, 0:L] + vp[:, 1:L + 1]
+                + vp[:, 2:L + 2] + vp[:, 3:L + 3]
+            ) * cp.float32(0.25)
+            u = u.reshape(rows, n)
+            v = v.reshape(rows, n)
+        gain = cp.float32(0.70)
+        return (u * gain).astype(cp.float32), (v * gain).astype(cp.float32)
 
     def _decode_secam_field_gpu(
         self,
