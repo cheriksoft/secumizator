@@ -40,7 +40,7 @@ from .rf import (
     make_video_envelope_gpu,
 )
 from .settings import RenderSettings
-from .standards import tx_sample_rate
+from .standards import sound_compatible, tx_sample_rate
 from .vhs import VHSAudioStage, VHSProfile, VHSVideoStage
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -763,8 +763,13 @@ def _receive(
     audio_raw_path = temp_dir / "audio.f32"
     audio_fh = None
     has_audio = bool(meta.get("has_audio", False))
+    tx_std = settings.tx_std_obj
     sound_in_iq = bool(meta.get("sound_in_iq", True))
-    has_iq_audio = has_audio and sound_in_iq
+    rx_has_sound = bool(rx_std.has_sound)
+    rx_sound_in_iq = bool(rx_std.sound_in_iq)
+    tx_has_iq_audio = bool(has_audio and sound_in_iq)
+    tx_has_radio_audio = bool(has_audio and not sound_in_iq)
+    sound_ok = sound_compatible(tx_std, rx_std)
     # In live mode with no audio output device there is no reason to decode
     # or spool the sound track at all.
     need_audio_out = bool(audio_sink is not None or not live)
@@ -775,24 +780,28 @@ def _receive(
     radio_generated = 0
     radio_delivered = 0
     radio_eof = True
-    if settings.distort_audio and has_iq_audio and need_audio_out:
-        audio_dec = AudioDecoder(
-            settings,
-            fs,
-            modulation=str(meta.get("sound_modulation", "fm")),
-            sound_amplitude=float(meta.get("sound_amplitude", 0.085)),
-            am_depth=float(meta.get("am_depth", 0.8)),
-            sound_bandwidth_khz=float(meta.get("sound_bandwidth_khz", 15.0)),
-        )
+    if (
+        settings.distort_audio
+        and need_audio_out
+        and rx_has_sound
+        and rx_sound_in_iq
+        and tx_has_iq_audio
+        and sound_ok
+    ):
+        # AudioDecoder always uses the *receiver* standard's sound carrier,
+        # deviation, modulation and bandwidth.
+        audio_dec = AudioDecoder(settings, fs)
         if vhs_profile is not None:
             vhs_audio = VHSAudioStage(vhs_profile, audio_dec.fs_dec)
         if audio_sink is None and not live:
             audio_fh = open(audio_raw_path, "wb", buffering=1024 * 1024)
     elif (
         settings.distort_audio
-        and has_audio
-        and not sound_in_iq
         and need_audio_out
+        and rx_has_sound
+        and not rx_sound_in_iq
+        and tx_has_radio_audio
+        and sound_ok
     ):
         stream = None
         try:
@@ -804,8 +813,8 @@ def _receive(
             radio_reader = stream
             radio_proc = AMRadioProcessor(
                 AUDIO_RATE,
-                bandwidth_khz=float(meta.get("sound_bandwidth_khz", 9.0)),
-                depth=float(meta.get("am_depth", 0.8)),
+                bandwidth_khz=float(rx_std.sound_bandwidth_khz),
+                depth=float(rx_std.am_depth),
             )
             out = radio_proc.process(first)
             radio_pending = out
@@ -813,20 +822,35 @@ def _receive(
             radio_eof = False
             if audio_sink is None and not live:
                 audio_fh = open(audio_raw_path, "wb", buffering=1024 * 1024)
-            log("Звук: отдельный AM-радиоканал, 9 кГц.")
+            log(
+                f"Звук: отдельный AM-радиоканал, "
+                f"{rx_std.sound_bandwidth_khz:g} кГц."
+            )
         else:
             if stream is not None:
                 stream.close()
             log("Звуковая дорожка отсутствует.")
-    elif not settings.distort_audio and (has_iq_audio or has_audio):
+    elif not settings.distort_audio and has_audio:
         log("Звук будет взят из исходника без эфирных искажений.")
-    elif (
-        live
-        and audio_sink is None
-        and settings.distort_audio
-        and (has_iq_audio or has_audio)
-    ):
+    elif settings.distort_audio and not need_audio_out and has_audio:
         log("Звук в живом приёме отключён (нет аудиовыхода).")
+    elif settings.distort_audio:
+        if not rx_has_sound:
+            log("Приёмник этого стандарта не имеет звукового канала.")
+        elif not has_audio:
+            log("Звуковая дорожка отсутствует.")
+        elif sound_in_iq != rx_sound_in_iq:
+            log("В эфире нет звукового канала, совместимого с приёмником.")
+        elif not sound_ok:
+            log(
+                f"Звук: стандарты не совпадают (TX {tx_std.key} "
+                f"+{tx_std.sound_offset_mhz:g} МГц "
+                f"{tx_std.sound_modulation.upper()}, RX {rx_std.key} "
+                f"+{rx_std.sound_offset_mhz:g} МГц "
+                f"{rx_std.sound_modulation.upper()}) — звук не принимается."
+            )
+        else:
+            log("Звуковая дорожка отсутствует.")
     else:
         log("Звуковая дорожка отсутствует.")
 
@@ -1104,10 +1128,14 @@ def render(
         finally:
             producer_thread.join()
 
+        if receive_error is not None:
+            if producer_errors and not isinstance(
+                producer_errors[0], OperationCancelled
+            ):
+                raise producer_errors[0]
+            raise receive_error
         if producer_errors:
             raise producer_errors[0]
-        if receive_error is not None:
-            raise receive_error
         assert result is not None
         video_path, audio_raw_path, audio_mode, audio_rate = result
         log(f"Тракт передатчика готов за {time.time() - start_time:.1f} с")

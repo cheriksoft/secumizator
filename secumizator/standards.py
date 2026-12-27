@@ -591,6 +591,34 @@ def color_params(system: ColorSystem | str, standard: BroadcastStandard) -> Colo
     )
 
 
+def sound_compatible(
+    tx_std: BroadcastStandard, rx_std: BroadcastStandard
+) -> bool:
+    """Whether a receiver set to ``rx_std`` can hear ``tx_std``'s sound.
+
+    Both ends must have a sound service and use the same delivery path
+    (in-vision IQ carrier vs. a separate AM radio channel), modulation,
+    carrier spacing, deviation and pre-emphasis.  Video standards that share
+    sound parameters (for example D and K) remain compatible; changing D
+    (+6.5 MHz) to B (+5.5 MHz) loses the sound just like a real TV.
+    """
+    if not (tx_std.has_sound and rx_std.has_sound):
+        return False
+    if bool(tx_std.sound_in_iq) != bool(rx_std.sound_in_iq):
+        return False
+    if str(tx_std.sound_modulation).lower() != str(
+        rx_std.sound_modulation
+    ).lower():
+        return False
+    if abs(float(tx_std.sound_offset_mhz) - float(rx_std.sound_offset_mhz)) > 0.05:
+        return False
+    if abs(float(tx_std.sound_deviation_khz) - float(rx_std.sound_deviation_khz)) > 1.0:
+        return False
+    if abs(float(tx_std.preemphasis_us) - float(rx_std.preemphasis_us)) > 1.0:
+        return False
+    return True
+
+
 def tx_sample_rate(standard: BroadcastStandard, color: ColorParams) -> int:
     """Return the RF/IF sample rate used for composite generation.
 

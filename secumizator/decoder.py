@@ -103,12 +103,22 @@ class ReceiverFrontEnd:
             settings.tx_color_obj.is_secam
             and self.rx_color.system in (ColorSystem.PAL, ColorSystem.NTSC)
         )
+
+        def luma_notch_filter(lo: float, hi: float, order: int):
+            if hi <= lo + 0.05e6:
+                # Receiver's expected chroma lies above the available IQ
+                # bandwidth (very different TX/RX line standards): bypass.
+                return np.array(
+                    [[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]], dtype=np.float64
+                )
+            return signal.butter(
+                order, [lo, hi], btype="bandstop", fs=self.fs, output="sos"
+            )
+
         if self.rx_color.is_secam:
             lo = max(0.4e6, 3.55e6)
             hi = min(0.46 * self.fs, 4.95e6)
-            self.luma_notch = signal.butter(
-                2, [lo, hi], btype="bandstop", fs=self.fs, output="sos"
-            )
+            self.luma_notch = luma_notch_filter(lo, hi, 2)
             luma_cut = 3.65e6
         elif fm_into_quadrature:
             # A PAL/NTSC notch centred on its own burst misses much of the
@@ -116,9 +126,7 @@ class ReceiverFrontEnd:
             # wider luminance notch so the picture stays sharp and clean.
             lo = max(0.4e6, 3.90e6)
             hi = min(0.47 * self.fs, 4.72e6)
-            self.luma_notch = signal.butter(
-                4, [lo, hi], btype="bandstop", fs=self.fs, output="sos"
-            )
+            self.luma_notch = luma_notch_filter(lo, hi, 4)
             luma_cut = min(
                 self.rx_std.video_bw_mhz * 1e6 * 0.95,
                 4.45e6,
@@ -129,9 +137,7 @@ class ReceiverFrontEnd:
             bw = max(0.45e6, fsc / 5.0)
             lo = max(0.2e6, fsc - 0.5 * bw)
             hi = min(0.475 * self.fs, fsc + 0.5 * bw)
-            self.luma_notch = signal.butter(
-                2, [lo, hi], btype="bandstop", fs=self.fs, output="sos"
-            )
+            self.luma_notch = luma_notch_filter(lo, hi, 2)
             luma_cut = min(
                 self.rx_std.video_bw_mhz * 1e6 * 0.95,
                 4.45e6,
@@ -1525,22 +1531,35 @@ class AudioDecoder:
         self,
         settings: RenderSettings,
         fs: int,
-        modulation: str = "fm",
-        sound_amplitude: float = 0.085,
-        am_depth: float = 0.8,
-        sound_bandwidth_khz: float = 15.0,
+        modulation: Optional[str] = None,
+        sound_amplitude: Optional[float] = None,
+        am_depth: Optional[float] = None,
+        sound_bandwidth_khz: Optional[float] = None,
     ):
         self.settings = settings
         self.fs = int(fs)
         self.tx_std = settings.tx_std_obj
         self.rx_std = settings.rx_std_obj
-        self.f_sound = self.tx_std.sound_offset_mhz * 1e6
-        self.deviation = self.tx_std.sound_deviation_khz * 1e3
+        rx = self.rx_std
+        # The receiver works to its own standard: tuning the sound mixer to
+        # the receiver's carrier spacing and using its deviation/modulation is
+        # what makes a mismatched standard genuinely lose the sound.
+        self.f_sound = rx.sound_offset_mhz * 1e6
+        self.deviation = rx.sound_deviation_khz * 1e3
         self.fs_dec = self.fs / float(self.DECIM)
         self.use_gpu = bool(settings.use_cuda and gpu.available())
+        if modulation is None:
+            modulation = rx.sound_modulation
+        if sound_amplitude is None:
+            sound_amplitude = rx.sound_amplitude
+        if am_depth is None:
+            am_depth = rx.am_depth
+        if sound_bandwidth_khz is None:
+            sound_bandwidth_khz = rx.sound_bandwidth_khz
         self.modulation = str(modulation).lower()
         self.sound_amplitude = max(1e-4, float(sound_amplitude))
         self.am_depth = max(0.05, min(0.95, float(am_depth)))
+        sound_bandwidth_khz = float(sound_bandwidth_khz)
 
         # Complex low-pass around the sound carrier.
         self.audio_cutoff = 125e3
